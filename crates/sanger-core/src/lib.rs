@@ -1,5 +1,10 @@
 //! Pure Rust core library for sanger-cli.
 
+pub mod abif;
+pub mod fastx;
+pub mod qc;
+pub mod trim;
+
 /// Returns the crate version of `sanger-core`.
 pub fn core_version() -> &'static str {
     env!("CARGO_PKG_VERSION")

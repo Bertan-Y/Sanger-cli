@@ -9,8 +9,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from Bio import SeqIO
-
 from . import __version__
 from ._backend import get_backend_name
 from .ab1_io import (
@@ -21,6 +19,8 @@ from .ab1_io import (
     batch_ab1_to_fastq,
     batch_fasta_to_fastq,
     fasta_to_fastq,
+    parse_fasta,
+    parse_fastq,
     read_ab1,
 )
 from .blast_excel import SUPPORTED_DATABASES, SampleBlastResult, run_blast_batch
@@ -47,6 +47,7 @@ from .qc import (
     SampleQC,
     analyze_directory,
     analyze_files,
+    evaluate_abif_record,
     evaluate_sample,
     format_qc_report,
     write_qc_reports,
@@ -759,20 +760,20 @@ def _extract_samples_and_qc(
             rec = read_ab1(p)
             name = p.stem
             samples.append((name, rec.sequence))
-            qc_map[name] = evaluate_sample(p, thresholds=th)
+            qc_map[name] = evaluate_abif_record(rec, thresholds=th)
         elif ext in _BLAST_FASTQ_EXTS:
-            records = list(SeqIO.parse(str(p), "fastq"))
-            for idx, seq_rec in enumerate(records):
-                name = seq_rec.id or p.stem
-                samples.append((name, str(seq_rec.seq)))
+            records = parse_fastq(p.read_text(encoding="utf-8", errors="replace"))
+            for idx, (rec_id, seq_str, _quals) in enumerate(records):
+                name = rec_id or p.stem
+                samples.append((name, seq_str))
                 if idx == 0:
                     qc_map[name] = evaluate_sample(p, thresholds=th)
         else:
             qc_src = _find_matching_qc_source(p, work_dir)
             matched_qc = evaluate_sample(qc_src, thresholds=th) if qc_src is not None else None
-            for seq_rec in SeqIO.parse(str(p), "fasta"):
-                name = seq_rec.id or p.stem
-                samples.append((name, str(seq_rec.seq)))
+            for rec_id, _desc, seq_str in parse_fasta(p.read_text(encoding="utf-8", errors="replace")):
+                name = rec_id or p.stem
+                samples.append((name, seq_str))
                 if matched_qc is not None:
                     qc_map[name] = matched_qc
 
@@ -1572,6 +1573,17 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     )
     p_conv.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
     p_conv.add_argument("--min-q", type=int, default=0, metavar="N", help="ab12fasta minimum kalite kırpma eşiği (varsayılan: 0)")
+    p_conv.add_argument(
+        "--trim-method",
+        choices=["edge", "mott"],
+        default="edge",
+        help="Kalite kırpma yöntemi: edge (kenar) veya mott (Modified Mott)",
+    )
+    p_conv.add_argument(
+        "--trim-primers",
+        action="store_true",
+        help="5' ve 3' uçlardan yaygın Sanger barkod primerlerini otomatik kes",
+    )
     p_conv.add_argument("--default-q", type=int, default=40, metavar="N", help="fasta2fastq varsayılan Phred skoru (varsayılan: 40)")
 
     # --- blast ---
@@ -1711,6 +1723,9 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
         return 1
 
+    trim_method = getattr(args, "trim_method", "edge")
+    do_trim_primers = bool(getattr(args, "trim_primers", False))
+
     if args.files:
         resolved = _resolve_input_files(args.files, work_dir)
         if resolved is None:
@@ -1718,9 +1733,19 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         outs: List[Path] = []
         for src in resolved:
             if args.action == "ab12fasta":
-                out = ab1_to_fasta(src, min_q=args.min_q)
+                out = ab1_to_fasta(
+                    src,
+                    min_q=args.min_q,
+                    trim_method=trim_method,
+                    trim_primers=do_trim_primers,
+                )
             elif args.action == "ab12fastq":
-                out = ab1_to_fastq(src)
+                fq_method = trim_method if trim_method == "mott" else "none"
+                out = ab1_to_fastq(
+                    src,
+                    trim_method=fq_method,
+                    trim_primers=do_trim_primers,
+                )
             else:
                 out = fasta_to_fastq(src, default_q=args.default_q)
             print(f"[+] {src.name} -> {out}")
@@ -1729,10 +1754,20 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "ab12fasta":
-        outs = batch_ab1_to_fasta(work_dir, min_q=args.min_q)
+        outs = batch_ab1_to_fasta(
+            work_dir,
+            min_q=args.min_q,
+            trim_method=trim_method,
+            trim_primers=do_trim_primers,
+        )
         dest_label = work_dir / "fasta"
     elif args.action == "ab12fastq":
-        outs = batch_ab1_to_fastq(work_dir)
+        fq_method = trim_method if trim_method == "mott" else "none"
+        outs = batch_ab1_to_fastq(
+            work_dir,
+            trim_method=fq_method,
+            trim_primers=do_trim_primers,
+        )
         dest_label = work_dir / "fastq"
     else:
         outs = batch_fasta_to_fastq(work_dir, default_q=args.default_q)
