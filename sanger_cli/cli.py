@@ -1545,6 +1545,23 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     p_recall.add_argument("--max-spacing", type=float, default=12.8, metavar="F", help="Maksimum baz aralığı (varsayılan: 12.8)")
     p_recall.add_argument("--curv-weight", type=float, default=1.5, metavar="F", help="2. türev eğrilik ağırlığı (varsayılan: 1.5)")
     p_recall.add_argument("--min-amp", type=int, default=20, metavar="N", help="Minimum pik genliği (varsayılan: 20)")
+    p_recall.add_argument(
+        "--mixed-peak-ratio",
+        type=float,
+        default=0.0,
+        metavar="F",
+        help="Karışık pik (IUPAC) için ikincil/birincil genlik oranı eşiği (varsayılan: 0.0 = kapalı)",
+    )
+    p_recall.add_argument(
+        "--smooth",
+        action="store_true",
+        help="5-noktalı Savitzky-Golay iz yumuşatma uygula",
+    )
+    p_recall.add_argument(
+        "--baseline-subtract",
+        action="store_true",
+        help="Kanal başına kayan pencere taban çizgisi (baseline) çıkarma uygula",
+    )
     p_recall.add_argument("-o", "--out-dir", default=None, metavar="OUT_DIR", help="Özel çıktı klasörü (varsayılan: base_recall/)")
 
     # --- convert ---
@@ -1695,6 +1712,9 @@ def _cmd_recall(args: argparse.Namespace) -> int:
         max_spacing=args.max_spacing,
         curv_weight=args.curv_weight,
         min_amp=args.min_amp,
+        baseline_subtract=bool(getattr(args, "baseline_subtract", False)),
+        smooth=bool(getattr(args, "smooth", False)),
+        mixed_peak_ratio=float(getattr(args, "mixed_peak_ratio", 0.0)),
     )
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
 
