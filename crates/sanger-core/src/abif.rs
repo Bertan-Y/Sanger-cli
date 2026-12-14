@@ -87,6 +87,7 @@ pub enum AbifValue {
     Shorts(Vec<i16>),
     Words(Vec<u16>),
     Longs(Vec<i32>),
+    Floats(Vec<f32>),
 }
 
 #[inline]
@@ -440,18 +441,23 @@ fn encode_abif_value(val: &AbifValue) -> (u16, u16, u32, Vec<u8>) {
             }
             (ETYPE_LONG, 4, vals.len() as u32, out)
         }
+        AbifValue::Floats(vals) => {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            (ETYPE_FLOAT, 4, vals.len() as u32, out)
+        }
     }
 }
 
-/// Write an updated ABIF `.ab1` file based on `src_path`, updating or inserting tags
-/// (e.g., `PBAS1/2`, `PCON1/2`, `PLOC1/2`, `P1AM1`, `P2AM1`, `P2BA1`).
-pub fn write_updated_abif(
-    src_path: &Path,
+/// Write an updated ABIF `.ab1` file based on in-memory `raw_bytes`, updating or inserting tags.
+pub fn write_updated_abif_bytes(
+    raw_bytes: &[u8],
     dst_path: &Path,
     updates: &[([u8; 4], u32, AbifValue)],
 ) -> Result<PathBuf, String> {
-    let mut raw = fs::read(src_path)
-        .map_err(|e| format!("Failed to read {}: {}", src_path.display(), e))?;
+    let mut raw = raw_bytes.to_vec();
     let (_version, mut entries) = parse_directory(&raw)?;
 
     let mut index_map: HashMap<([u8; 4], u32), usize> = HashMap::new();
@@ -524,6 +530,18 @@ pub fn write_updated_abif(
     fs::write(dst_path, &raw)
         .map_err(|e| format!("Failed to write {}: {}", dst_path.display(), e))?;
     Ok(dst_path.to_path_buf())
+}
+
+/// Write an updated ABIF `.ab1` file based on `src_path`, updating or inserting tags
+/// (e.g., `PBAS1/2`, `PCON1/2`, `PLOC1/2`, `P1AM1`, `P2AM1`, `P2BA1`).
+pub fn write_updated_abif(
+    src_path: &Path,
+    dst_path: &Path,
+    updates: &[([u8; 4], u32, AbifValue)],
+) -> Result<PathBuf, String> {
+    let raw = fs::read(src_path)
+        .map_err(|e| format!("Failed to read {}: {}", src_path.display(), e))?;
+    write_updated_abif_bytes(&raw, dst_path, updates)
 }
 
 #[cfg(test)]

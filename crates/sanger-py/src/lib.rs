@@ -226,6 +226,162 @@ fn analyze_files_qc_py(
     Ok(out.into())
 }
 
+fn recall_result_to_pydict(
+    py: Python<'_>,
+    r: sanger_core::recall::RecallResult,
+) -> PyResult<PyObject> {
+    let d = PyDict::new(py);
+    d.set_item("source_path", r.source_path.to_string_lossy().into_owned())?;
+    d.set_item("recalled_ab1", r.recalled_ab1.to_string_lossy().into_owned())?;
+    d.set_item("recalled_fasta", r.recalled_fasta.to_string_lossy().into_owned())?;
+    d.set_item("recalled_fastq", r.recalled_fastq.to_string_lossy().into_owned())?;
+    d.set_item(
+        "rescued_fasta",
+        r.rescued_fasta.map(|p| p.to_string_lossy().into_owned()),
+    )?;
+    d.set_item("original_len", r.original_len)?;
+    d.set_item("recalled_len", r.recalled_len)?;
+    d.set_item("rescued_len", r.rescued_len)?;
+    d.set_item("estimated_spacing", r.estimated_spacing)?;
+    d.set_item("mixed_peak_count", r.mixed_peak_count)?;
+    Ok(d.into())
+}
+
+/// Perform phase-tracking + 2nd-derivative base re-calling on a single `.ab1` file.
+#[pyfunction]
+#[pyo3(signature = (
+    ab1_path,
+    out_dir=None,
+    start_mode="after_last_called",
+    start_point=0,
+    end_point=0,
+    target_spacing=0.0,
+    min_spacing=10.5,
+    max_spacing=12.8,
+    adapt_rate=0.10,
+    curv_weight=1.5,
+    min_amp=20,
+    win_left=0.38,
+    win_right=0.42,
+    baseline_subtract=false,
+    smooth=false,
+    mixed_peak_ratio=0.0
+))]
+#[allow(clippy::too_many_arguments)]
+fn recall_ab1_py(
+    py: Python<'_>,
+    ab1_path: &str,
+    out_dir: Option<&str>,
+    start_mode: &str,
+    start_point: usize,
+    end_point: usize,
+    target_spacing: f64,
+    min_spacing: f64,
+    max_spacing: f64,
+    adapt_rate: f64,
+    curv_weight: f64,
+    min_amp: i32,
+    win_left: f64,
+    win_right: f64,
+    baseline_subtract: bool,
+    smooth: bool,
+    mixed_peak_ratio: f64,
+) -> PyResult<PyObject> {
+    let src = PathBuf::from(ab1_path);
+    let out_p = out_dir.map(PathBuf::from);
+    let params = sanger_core::recall::RecallParams {
+        start_mode: start_mode.to_string(),
+        start_point,
+        end_point,
+        target_spacing,
+        min_spacing,
+        max_spacing,
+        adapt_rate,
+        curv_weight,
+        min_amp,
+        win_left,
+        win_right,
+        baseline_subtract,
+        smooth,
+        mixed_peak_ratio,
+    };
+    let res = py
+        .allow_threads(|| sanger_core::recall::recall_ab1(&src, &params, out_p.as_deref()))
+        .map_err(PyValueError::new_err)?;
+    recall_result_to_pydict(py, res)
+}
+
+/// Perform parallel base re-calling across multiple `.ab1` files using `rayon`.
+#[pyfunction]
+#[pyo3(signature = (
+    paths,
+    out_dir=None,
+    start_mode="after_last_called",
+    start_point=0,
+    end_point=0,
+    target_spacing=0.0,
+    min_spacing=10.5,
+    max_spacing=12.8,
+    adapt_rate=0.10,
+    curv_weight=1.5,
+    min_amp=20,
+    win_left=0.38,
+    win_right=0.42,
+    baseline_subtract=false,
+    smooth=false,
+    mixed_peak_ratio=0.0
+))]
+#[allow(clippy::too_many_arguments)]
+fn batch_recall_ab1_py(
+    py: Python<'_>,
+    paths: Vec<String>,
+    out_dir: Option<&str>,
+    start_mode: &str,
+    start_point: usize,
+    end_point: usize,
+    target_spacing: f64,
+    min_spacing: f64,
+    max_spacing: f64,
+    adapt_rate: f64,
+    curv_weight: f64,
+    min_amp: i32,
+    win_left: f64,
+    win_right: f64,
+    baseline_subtract: bool,
+    smooth: bool,
+    mixed_peak_ratio: f64,
+) -> PyResult<PyObject> {
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let out_p = out_dir.map(PathBuf::from);
+    let params = sanger_core::recall::RecallParams {
+        start_mode: start_mode.to_string(),
+        start_point,
+        end_point,
+        target_spacing,
+        min_spacing,
+        max_spacing,
+        adapt_rate,
+        curv_weight,
+        min_amp,
+        win_left,
+        win_right,
+        baseline_subtract,
+        smooth,
+        mixed_peak_ratio,
+    };
+    let results = py
+        .allow_threads(|| {
+            sanger_core::recall::batch_recall_parallel(&path_bufs, &params, out_p.as_deref())
+        })
+        .map_err(PyValueError::new_err)?;
+
+    let out = PyList::empty(py);
+    for r in results {
+        out.append(recall_result_to_pydict(py, r)?)?;
+    }
+    Ok(out.into())
+}
+
 /// Python extension module `sanger_cli._core`.
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -242,5 +398,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(trim_primers_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_crl20_py, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_files_qc_py, m)?)?;
+    m.add_function(wrap_pyfunction!(recall_ab1_py, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_recall_ab1_py, m)?)?;
     Ok(())
 }
