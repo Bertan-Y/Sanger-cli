@@ -382,9 +382,130 @@ fn batch_recall_ab1_py(
     Ok(out.into())
 }
 
+fn search_hit_to_pydict(py: Python<'_>, h: sanger_core::search::SearchHit) -> PyResult<PyObject> {
+    let d = PyDict::new(py);
+    d.set_item("header", h.header)?;
+    d.set_item("identity_pct", h.identity_pct)?;
+    d.set_item("query_cover_pct", h.query_cover_pct)?;
+    d.set_item("bit_score", h.bit_score)?;
+    d.set_item("evalue", h.evalue)?;
+    d.set_item("align_len", h.align_len)?;
+    d.set_item("mismatches", h.mismatches)?;
+    d.set_item("gaps", h.gaps)?;
+    d.set_item("is_reverse", h.is_reverse)?;
+    Ok(d.into())
+}
+
+fn search_hits_to_pylist(
+    py: Python<'_>,
+    hits: Vec<sanger_core::search::SearchHit>,
+) -> PyResult<PyObject> {
+    let out = PyList::empty(py);
+    for h in hits {
+        out.append(search_hit_to_pydict(py, h)?)?;
+    }
+    Ok(out.into())
+}
+
+/// In-memory 2-bit k-mer inverted index for fast local FASTA search.
+#[pyclass]
+struct PyLocalFastaIndex {
+    inner: sanger_core::search::LocalFastaIndex,
+}
+
+#[pymethods]
+impl PyLocalFastaIndex {
+    /// Load a plain or `.gz` FASTA file into an indexed `PyLocalFastaIndex`.
+    #[staticmethod]
+    fn from_file(py: Python<'_>, path: &str) -> PyResult<Self> {
+        let p = PathBuf::from(path);
+        let inner = py
+            .allow_threads(|| sanger_core::search::LocalFastaIndex::from_file(&p))
+            .map_err(PyValueError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Return the number of indexed FASTA sequences.
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Search a single DNA sequence against the indexed FASTA database.
+    #[pyo3(signature = (seq, hitlist_size=10))]
+    fn search(&self, py: Python<'_>, seq: &str, hitlist_size: usize) -> PyResult<PyObject> {
+        let q = seq.to_string();
+        let hits = py.allow_threads(|| self.inner.search_single(&q, hitlist_size));
+        search_hits_to_pylist(py, hits)
+    }
+
+    /// Search a batch of DNA sequences in parallel using `rayon`.
+    #[pyo3(signature = (seqs, hitlist_size=10))]
+    fn search_batch(
+        &self,
+        py: Python<'_>,
+        seqs: Vec<String>,
+        hitlist_size: usize,
+    ) -> PyResult<PyObject> {
+        let batch_hits = py.allow_threads(|| self.inner.search_batch(&seqs, hitlist_size));
+        let out = PyList::empty(py);
+        for hits in batch_hits {
+            out.append(search_hits_to_pylist(py, hits)?)?;
+        }
+        Ok(out.into())
+    }
+}
+
+/// Build an index from `fasta_path` and search a single sequence.
+#[pyfunction]
+#[pyo3(signature = (seq, fasta_path, hitlist_size=10))]
+fn search_fasta_single_py(
+    py: Python<'_>,
+    seq: &str,
+    fasta_path: &str,
+    hitlist_size: usize,
+) -> PyResult<PyObject> {
+    let p = PathBuf::from(fasta_path);
+    let q = seq.to_string();
+    let hits = py
+        .allow_threads(|| {
+            let idx = sanger_core::search::LocalFastaIndex::from_file(&p)?;
+            Ok::<_, String>(idx.search_single(&q, hitlist_size))
+        })
+        .map_err(PyValueError::new_err)?;
+    search_hits_to_pylist(py, hits)
+}
+
+/// Build an index from `fasta_path` and search a batch of sequences in parallel.
+#[pyfunction]
+#[pyo3(signature = (seqs, fasta_path, hitlist_size=10))]
+fn search_fasta_batch_py(
+    py: Python<'_>,
+    seqs: Vec<String>,
+    fasta_path: &str,
+    hitlist_size: usize,
+) -> PyResult<PyObject> {
+    let p = PathBuf::from(fasta_path);
+    let batch_hits = py
+        .allow_threads(|| {
+            let idx = sanger_core::search::LocalFastaIndex::from_file(&p)?;
+            Ok::<_, String>(idx.search_batch(&seqs, hitlist_size))
+        })
+        .map_err(PyValueError::new_err)?;
+    let out = PyList::empty(py);
+    for hits in batch_hits {
+        out.append(search_hits_to_pylist(py, hits)?)?;
+    }
+    Ok(out.into())
+}
+
 /// Python extension module `sanger_cli._core`.
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyLocalFastaIndex>()?;
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
     m.add_function(wrap_pyfunction!(health_check, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
@@ -400,5 +521,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(analyze_files_qc_py, m)?)?;
     m.add_function(wrap_pyfunction!(recall_ab1_py, m)?)?;
     m.add_function(wrap_pyfunction!(batch_recall_ab1_py, m)?)?;
+    m.add_function(wrap_pyfunction!(search_fasta_single_py, m)?)?;
+    m.add_function(wrap_pyfunction!(search_fasta_batch_py, m)?)?;
     Ok(())
 }

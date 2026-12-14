@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import requests
+
+from . import _backend
 
 from .blast_excel import (
     SUPPORTED_DATABASES,
@@ -38,6 +41,9 @@ REMOTE_PROVIDERS = frozenset({"ncbi", "bold", "ebi", "ddbj", "ezbiocloud"})
 _COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 _BLAST_DB_EXTS = (".nin", ".nhr", ".nsq", ".nal", ".00.nin", ".ndb")
 _TR_ASCII = str.maketrans("ğĞüÜşŞıİöÖçÇ", "gGuUsSiIoOcC")
+
+_RUST_INDEX_CACHE: Dict[Tuple[str, int, int], Any] = {}
+_RUST_INDEX_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -559,6 +565,84 @@ def _match_fasta_python(
     return results
 
 
+def _get_rust_fasta_index(fasta_path: Path) -> Any:
+    """Return a cached Rust ``PyLocalFastaIndex`` keyed by ``(resolved_path, mtime_ns, size)``."""
+    core = _backend.get_core_module()
+    if core is None:
+        raise RuntimeError("Rust core module is not active.")
+    resolved = fasta_path.expanduser().resolve()
+    st = resolved.stat()
+    cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    with _RUST_INDEX_LOCK:
+        cached = _RUST_INDEX_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        idx = core.PyLocalFastaIndex.from_file(str(resolved))
+        _RUST_INDEX_CACHE[cache_key] = idx
+        return idx
+
+
+def _raw_hits_to_blast_hits(
+    raw_hits: Sequence[Dict[str, Any]],
+    provider: str,
+    hitlist_size: int,
+) -> List[BlastHit]:
+    results: List[BlastHit] = []
+    for rank_idx, item in enumerate(raw_hits[:hitlist_size], 1):
+        header = str(item.get("header", ""))
+        acc, species, strain, hit_def = parse_fasta_header(header, provider=provider)
+        results.append(
+            BlastHit(
+                rank=rank_idx,
+                accession=acc,
+                species=species,
+                strain=strain,
+                identity_pct=float(item.get("identity_pct", 0.0)),
+                query_cover_pct=float(item.get("query_cover_pct", 0.0)),
+                evalue=str(item.get("evalue", "1.0")),
+                bit_score=float(item.get("bit_score", 0.0)),
+                align_len=int(item.get("align_len", 0)),
+                mismatches=int(item.get("mismatches", 0)),
+                gaps=int(item.get("gaps", 0)),
+                hit_def=hit_def,
+            )
+        )
+    return results
+
+
+def _match_fasta_rust(
+    clean_seq: str,
+    fasta_path: Path,
+    provider: str = "local",
+    hitlist_size: int = 10,
+) -> List[BlastHit]:
+    """Rust 2-bit k-mer + affine-gap Banded Smith-Waterman search against a local FASTA."""
+    idx = _get_rust_fasta_index(fasta_path)
+    raw_hits = idx.search(clean_seq, hitlist_size=hitlist_size)
+    return _raw_hits_to_blast_hits(raw_hits, provider=provider, hitlist_size=hitlist_size)
+
+
+def match_fasta_batch(
+    sequences: Sequence[str],
+    fasta_path: Path,
+    provider: str = "local",
+    hitlist_size: int = 10,
+) -> List[List[BlastHit]]:
+    """Batch local FASTA search using Rust rayon index when active, else pure Python."""
+    cleaned = [_clean_sequence(s) for s in sequences]
+    if _backend.is_rust_active():
+        idx = _get_rust_fasta_index(fasta_path)
+        batch_raw = idx.search_batch(cleaned, hitlist_size=hitlist_size)
+        return [
+            _raw_hits_to_blast_hits(raw_hits, provider=provider, hitlist_size=hitlist_size)
+            for raw_hits in batch_raw
+        ]
+    return [
+        _match_fasta_python(seq, fasta_path, provider=provider, hitlist_size=hitlist_size)
+        for seq in cleaned
+    ]
+
+
 def _is_blast_db(db_path: str) -> bool:
     return any(Path(f"{db_path}{ext}").exists() for ext in _BLAST_DB_EXTS)
 
@@ -675,6 +759,8 @@ def query_local_db(
         raise RuntimeError(
             f"blastn ikili dosyası bulunamadı ve '{p}' düz FASTA dosyası değil."
         )
+    if _backend.is_rust_active():
+        return _match_fasta_rust(clean_seq, p, provider=provider, hitlist_size=hitlist_size)
     return _match_fasta_python(clean_seq, p, provider=provider, hitlist_size=hitlist_size)
 
 
