@@ -1,5 +1,6 @@
 # sanger-cli kurulum betigi / installer script (Windows 10 / 11)
 # Izole sanal ortam (venv) olusturur ve Kullanici PATH'ine ekler.
+# Pre-built .whl -> Cargo/Rust derlemesi -> Saf Python fallback sirasini izler.
 
 $ErrorActionPreference = "Stop"
 
@@ -90,17 +91,75 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-& $VenvPython -m pip install --upgrade $PSScriptRoot
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "HATA / ERROR: sanger-cli kurulumu basarisiz oldu / Failed to install sanger-cli." -ForegroundColor Red
-    exit 1
+$InstalledMode = ""
+
+# 3a. Oncelik: wheels\ veya dist\ icinde pre-built .whl varsa kur
+foreach ($SubDir in @("wheels", "dist")) {
+    $WheelDir = Join-Path $PSScriptRoot $SubDir
+    if (Test-Path $WheelDir) {
+        $Wheels = Get-ChildItem -Path $WheelDir -Filter "*.whl" -ErrorAction SilentlyContinue
+        if ($Wheels -and $Wheels.Count -gt 0) {
+            Write-Host "  -> On-derlenmis wheel bulundu / Pre-built wheel found ($WheelDir), kuruluyor..."
+            & $VenvPython -m pip install --upgrade --find-links $WheelDir sanger-cli
+            if ($LASTEXITCODE -eq 0) {
+                $InstalledMode = "wheel"
+                break
+            } else {
+                Write-Host "  -> Uyari: Wheel kurulumu basarisiz, diger yontemlere geciliyor..." -ForegroundColor Yellow
+            }
+        }
+    }
 }
+
+# 3b. Cargo/Rust kuruluysa maturin ile Rust uzantili kurulum yap
+if ([string]::IsNullOrEmpty($InstalledMode)) {
+    $CargoCmd = Get-Command "cargo" -ErrorAction SilentlyContinue
+    if ($CargoCmd) {
+        Write-Host "  -> Cargo/Rust bulundu, Rust hizlandirmali kurulum yapiliyor..."
+        & $VenvPython -m pip install --upgrade $PSScriptRoot
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "HATA / ERROR: sanger-cli kurulumu basarisiz oldu / Failed to install sanger-cli." -ForegroundColor Red
+            exit 1
+        }
+        $InstalledMode = "rust-source"
+    }
+}
+
+# 3c. Rust/Cargo yoksa ve wheel bulunamadiysa temiz saf Python fallback kurulumu
+if ([string]::IsNullOrEmpty($InstalledMode)) {
+    Write-Host "  -> Cargo/Rust veya uyumlu .whl bulunamadi; saf Python (fallback) kurulumu yapiliyor..."
+    & $VenvPython -m pip install --upgrade "openpyxl>=3.1" "requests>=2.28"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "HATA / ERROR: Bagimliliklar kurulamadi / Failed to install dependencies." -ForegroundColor Red
+        exit 1
+    }
+
+    $SitePackages = (& $VenvPython -c "import sysconfig; print(sysconfig.get_path('purelib'))").Trim()
+    if ([string]::IsNullOrWhiteSpace($SitePackages) -or -not (Test-Path $SitePackages)) {
+        Write-Host "HATA / ERROR: site-packages yolu bulunamadi / Failed to resolve site-packages path." -ForegroundColor Red
+        exit 1
+    }
+
+    $TargetPkg = Join-Path $SitePackages "sanger_cli"
+    if (Test-Path $TargetPkg) {
+        Remove-Item -Path $TargetPkg -Recurse -Force
+    }
+    Copy-Item -Path (Join-Path $PSScriptRoot "sanger_cli") -Destination $TargetPkg -Recurse -Force
+    $InstalledMode = "python-fallback"
+}
+
+Write-Host "  -> Kurulum modu / Install mode: $InstalledMode"
 
 # 4. .cmd baslaticilari olusturma ve Kullanici PATH'ine ekleme
 Write-Host "[4/4] Komut baslaticilari olusturuluyor / Creating command launchers: $BinDir"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-$LauncherContent = "@echo off`r`n`"$VenvDir\Scripts\sanger-cli.exe`" %*`r`n"
+$VenvExe = Join-Path $VenvDir "Scripts\sanger-cli.exe"
+if ($InstalledMode -eq "python-fallback" -or -not (Test-Path $VenvExe)) {
+    $LauncherContent = "@echo off`r`n`"$VenvPython`" -c `"import sys; from sanger_cli.cli import main; sys.exit(main())`" %*`r`n"
+} else {
+    $LauncherContent = "@echo off`r`n`"$VenvExe`" %*`r`n"
+}
 Set-Content -Path (Join-Path $BinDir "sanger-cli.cmd") -Value $LauncherContent -Encoding ASCII
 Set-Content -Path (Join-Path $BinDir "sangercli.cmd") -Value $LauncherContent -Encoding ASCII
 
@@ -149,5 +208,8 @@ Write-Host "  sanger-cli                      # Etkilesimli menu / Interactive m
 Write-Host "  sanger-cli qc --help            # Kalite kontrol / Quality control"
 Write-Host "  sanger-cli recall --help        # Base recall secenekleri / options"
 Write-Host "  sanger-cli convert --help       # Format donusumu / Format conversion"
+Write-Host "  sanger-cli assemble --help      # Okuma birlestirme / Pairwise assembly"
+Write-Host "  sanger-cli variant --help       # Varyant cagrisi / Variant calling"
+Write-Host "  sanger-cli report --help        # HTML QC raporu / HTML QC report"
 Write-Host "  sanger-cli blast --help         # BLAST ve Excel raporu / BLAST & Excel report"
 Write-Host ""

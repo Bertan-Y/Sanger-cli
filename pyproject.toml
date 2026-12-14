@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61.0"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "sanger-cli"
-version = "1.0.0"
+version = "2.0.0"
 description = "Command-line toolkit for Sanger (.ab1) & FASTQ quality control, chromatogram base re-calling, format conversion, and multi-database parallel BLAST Excel reporting"
 readme = "README.md"
 license = { text = "MIT" }
@@ -29,14 +29,24 @@ classifiers = [
 ]
 requires-python = ">=3.9"
 dependencies = [
-    "biopython>=1.80",
     "openpyxl>=3.1",
     "requests>=2.28",
+]
+
+[project.optional-dependencies]
+bio = [
+    "biopython>=1.80",
 ]
 
 [project.scripts]
 sanger-cli = "sanger_cli.cli:main"
 sangercli = "sanger_cli.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["sanger_cli*"]
+[tool.maturin]
+manifest-path = "crates/sanger-py/Cargo.toml"
+module-name = "sanger_cli._core"
+bindings = "pyo3"
+features = ["pyo3/extension-module"]
+python-source = "."
+include = ["sanger_cli/**/*.py", "LICENSE", "README.md"]
+exclude = ["sanger_cli/*.so", "sanger_cli/*.pyd", "sanger_cli/*.dylib", "sanger_cli/**/__pycache__/**"]

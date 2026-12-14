@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import difflib
 import gzip
+import hashlib
+import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import requests
+
+from . import _backend
 
 from .blast_excel import (
     SUPPORTED_DATABASES,
@@ -24,7 +30,7 @@ from .blast_excel import (
     blast_sequence,
     parse_species_and_strain,
 )
-from .i18n import load_config, save_config, t
+from .i18n import get_config_dir, load_config, save_config, t
 
 BOLD_API_URL = "https://v4.boldsystems.org/index.php/API_Public/sequence"
 EBI_BLAST_BASE_URL = "https://www.ebi.ac.uk/Tools/services/rest/ncbiblast"
@@ -38,6 +44,124 @@ REMOTE_PROVIDERS = frozenset({"ncbi", "bold", "ebi", "ddbj", "ezbiocloud"})
 _COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 _BLAST_DB_EXTS = (".nin", ".nhr", ".nsq", ".nal", ".00.nin", ".ndb")
 _TR_ASCII = str.maketrans("ğĞüÜşŞıİöÖçÇ", "gGuUsSiIoOcC")
+
+_RUST_INDEX_CACHE: Dict[Tuple[str, int, int], Any] = {}
+_RUST_INDEX_LOCK = threading.Lock()
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_HTTP_SESSION: Optional[requests.Session] = None
+_HTTP_SESSION_LOCK = threading.Lock()
+
+
+def _get_http_session() -> requests.Session:
+    """Return a module-level thread-safe requests.Session for connection pooling."""
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        with _HTTP_SESSION_LOCK:
+            if _HTTP_SESSION is None:
+                _HTTP_SESSION = requests.Session()
+    return _HTTP_SESSION
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    """Perform HTTP GET via Session, respecting monkeypatched requests.get in tests."""
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _get_http_session().get(url, **kwargs)
+
+
+def _http_post(url: str, **kwargs: Any) -> requests.Response:
+    """Perform HTTP POST via Session, respecting monkeypatched requests.post in tests."""
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    return _get_http_session().post(url, **kwargs)
+
+
+def _is_cache_disabled() -> bool:
+    """Return True when SANGER_CLI_NO_CACHE disables the SQLite BLAST cache."""
+    return os.environ.get("SANGER_CLI_NO_CACHE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _get_blast_cache_path() -> Path:
+    """Return path to the SQLite BLAST cache database."""
+    return get_config_dir() / "blast_cache.sqlite"
+
+
+def _ensure_cache_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS blast_cache (
+            cache_key TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            database TEXT NOT NULL,
+            hits_json TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )
+        """
+    )
+
+
+def _make_cache_key(provider: str, database: str, clean_seq: str, hitlist_size: int) -> str:
+    raw = f"{provider}|{database}|{clean_seq}|{hitlist_size}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _cache_get(cache_key: str) -> Optional[List[BlastHit]]:
+    """Fetch cached BlastHit list from SQLite, or return None on miss/disabled."""
+    if _is_cache_disabled():
+        return None
+    db_path = _get_blast_cache_path()
+    if not db_path.exists():
+        return None
+    try:
+        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+            _ensure_cache_table(conn)
+            row = conn.execute(
+                "SELECT hits_json FROM blast_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if not row:
+            return None
+        items = json.loads(row[0])
+        return [BlastHit(**item) for item in items]
+    except Exception:
+        return None
+
+
+def _cache_put(cache_key: str, provider: str, database: str, hits: Sequence[BlastHit]) -> None:
+    """Store BlastHit list in the SQLite BLAST cache."""
+    if _is_cache_disabled():
+        return
+    db_path = _get_blast_cache_path()
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps([asdict(h) for h in hits], ensure_ascii=False)
+        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+            _ensure_cache_table(conn)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO blast_cache
+                    (cache_key, provider, database, hits_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (cache_key, provider, database, payload, time.time()),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def clear_blast_cache() -> int:
+    """Delete all cached BLAST entries from blast_cache.sqlite and return removed count."""
+    db_path = _get_blast_cache_path()
+    if not db_path.exists():
+        return 0
+    with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+        _ensure_cache_table(conn)
+        cur = conn.execute("DELETE FROM blast_cache")
+        conn.commit()
+        return cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
 
 
 @dataclass(frozen=True)
@@ -310,6 +434,23 @@ def save_db_path(provider: str, db_path: str) -> Path:
     return save_config(cfg)
 
 
+def get_ncbi_api_key() -> Optional[str]:
+    """Return NCBI API key from NCBI_API_KEY env var or config.json."""
+    env_key = os.environ.get("NCBI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    cfg = load_config()
+    direct = str(cfg.get("ncbi_api_key", "")).strip()
+    if direct:
+        return direct
+    keys = cfg.get("api_keys", {})
+    if isinstance(keys, dict):
+        nested = str(keys.get("ncbi", "")).strip()
+        if nested:
+            return nested
+    return None
+
+
 def get_saved_api_key(provider: str = "ezbiocloud") -> Optional[str]:
     """Return saved API key from env var or config.json."""
     if provider == "ezbiocloud":
@@ -559,6 +700,84 @@ def _match_fasta_python(
     return results
 
 
+def _get_rust_fasta_index(fasta_path: Path) -> Any:
+    """Return a cached Rust ``PyLocalFastaIndex`` keyed by ``(resolved_path, mtime_ns, size)``."""
+    core = _backend.get_core_module()
+    if core is None:
+        raise RuntimeError("Rust core module is not active.")
+    resolved = fasta_path.expanduser().resolve()
+    st = resolved.stat()
+    cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    with _RUST_INDEX_LOCK:
+        cached = _RUST_INDEX_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        idx = core.PyLocalFastaIndex.from_file(str(resolved))
+        _RUST_INDEX_CACHE[cache_key] = idx
+        return idx
+
+
+def _raw_hits_to_blast_hits(
+    raw_hits: Sequence[Dict[str, Any]],
+    provider: str,
+    hitlist_size: int,
+) -> List[BlastHit]:
+    results: List[BlastHit] = []
+    for rank_idx, item in enumerate(raw_hits[:hitlist_size], 1):
+        header = str(item.get("header", ""))
+        acc, species, strain, hit_def = parse_fasta_header(header, provider=provider)
+        results.append(
+            BlastHit(
+                rank=rank_idx,
+                accession=acc,
+                species=species,
+                strain=strain,
+                identity_pct=float(item.get("identity_pct", 0.0)),
+                query_cover_pct=float(item.get("query_cover_pct", 0.0)),
+                evalue=str(item.get("evalue", "1.0")),
+                bit_score=float(item.get("bit_score", 0.0)),
+                align_len=int(item.get("align_len", 0)),
+                mismatches=int(item.get("mismatches", 0)),
+                gaps=int(item.get("gaps", 0)),
+                hit_def=hit_def,
+            )
+        )
+    return results
+
+
+def _match_fasta_rust(
+    clean_seq: str,
+    fasta_path: Path,
+    provider: str = "local",
+    hitlist_size: int = 10,
+) -> List[BlastHit]:
+    """Rust 2-bit k-mer + affine-gap Banded Smith-Waterman search against a local FASTA."""
+    idx = _get_rust_fasta_index(fasta_path)
+    raw_hits = idx.search(clean_seq, hitlist_size=hitlist_size)
+    return _raw_hits_to_blast_hits(raw_hits, provider=provider, hitlist_size=hitlist_size)
+
+
+def match_fasta_batch(
+    sequences: Sequence[str],
+    fasta_path: Path,
+    provider: str = "local",
+    hitlist_size: int = 10,
+) -> List[List[BlastHit]]:
+    """Batch local FASTA search using Rust rayon index when active, else pure Python."""
+    cleaned = [_clean_sequence(s) for s in sequences]
+    if _backend.is_rust_active():
+        idx = _get_rust_fasta_index(fasta_path)
+        batch_raw = idx.search_batch(cleaned, hitlist_size=hitlist_size)
+        return [
+            _raw_hits_to_blast_hits(raw_hits, provider=provider, hitlist_size=hitlist_size)
+            for raw_hits in batch_raw
+        ]
+    return [
+        _match_fasta_python(seq, fasta_path, provider=provider, hitlist_size=hitlist_size)
+        for seq in cleaned
+    ]
+
+
 def _is_blast_db(db_path: str) -> bool:
     return any(Path(f"{db_path}{ext}").exists() for ext in _BLAST_DB_EXTS)
 
@@ -675,6 +894,8 @@ def query_local_db(
         raise RuntimeError(
             f"blastn ikili dosyası bulunamadı ve '{p}' düz FASTA dosyası değil."
         )
+    if _backend.is_rust_active():
+        return _match_fasta_rust(clean_seq, p, provider=provider, hitlist_size=hitlist_size)
     return _match_fasta_python(clean_seq, p, provider=provider, hitlist_size=hitlist_size)
 
 
@@ -686,7 +907,7 @@ def query_bold(
 ) -> List[BlastHit]:
     """Query BOLD Systems Identification Engine API and return BlastHit list."""
     clean_seq = _clean_sequence(sequence)
-    resp = requests.get(
+    resp = _http_get(
         BOLD_API_URL,
         params={"db": database or "COX1", "sequence": clean_seq},
         timeout=timeout,
@@ -837,7 +1058,7 @@ def query_ebi(
     limit_str = _snap_ebi_limit(hitlist_size)
     resolved_email = (email or "").strip() or get_saved_email()
 
-    run_resp = requests.post(
+    run_resp = _http_post(
         f"{EBI_BLAST_BASE_URL}/run",
         data={
             "email": resolved_email,
@@ -857,11 +1078,11 @@ def query_ebi(
 
     elapsed = 0
     while elapsed <= max_wait_seconds:
-        st_resp = requests.get(f"{EBI_BLAST_BASE_URL}/status/{job_id}", timeout=timeout)
+        st_resp = _http_get(f"{EBI_BLAST_BASE_URL}/status/{job_id}", timeout=timeout)
         _raise_for_ebi_status(st_resp)
         status = st_resp.text.strip().upper()
         if status == "FINISHED":
-            xml_resp = requests.get(
+            xml_resp = _http_get(
                 f"{EBI_BLAST_BASE_URL}/result/{job_id}/xml",
                 timeout=timeout,
             )
@@ -914,7 +1135,7 @@ def _parse_json_hits(records: Sequence[Dict[str, Any]], qlen: int, hitlist_size:
 
 def _ddbj_request(method: str, url: str, **kwargs: Any) -> requests.Response:
     """Execute an HTTP request against DDBJ BLAST API with clear network/SSL errors."""
-    fn = requests.post if method.upper() == "POST" else requests.get
+    fn = _http_post if method.upper() == "POST" else _http_get
     try:
         resp = fn(url, **kwargs)
         resp.raise_for_status()
@@ -998,7 +1219,7 @@ def query_ezbiocloud(
     clean_seq = _clean_sequence(sequence)
     resolved_key = (api_key or get_saved_api_key("ezbiocloud") or "").strip()
     if resolved_key:
-        resp = requests.post(
+        resp = _http_post(
             EZBIOCLOUD_API_URL,
             headers={
                 "Authorization": f"Bearer {resolved_key}",
@@ -1039,7 +1260,7 @@ def query_custom_api(
 ) -> List[BlastHit]:
     """Query a user-configured custom BLAST REST API endpoint."""
     clean_seq = _clean_sequence(sequence)
-    resp = requests.post(
+    resp = _http_post(
         api_url,
         json={"sequence": clean_seq, "hitlist_size": hitlist_size},
         timeout=timeout,
@@ -1097,49 +1318,65 @@ def query_provider(
         raise ValueError(f"Desteklenmeyen BLAST sağlayıcısı: {provider}")
 
     db = database or spec.default_db
+    clean_seq = _clean_sequence(sequence)
+    cache_db = (db_path or spec.db_path or "").strip() if spec.is_custom and (db_path or spec.db_path) else db
+    cache_key = _make_cache_key(prov, cache_db, clean_seq, hitlist_size)
+
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
 
     if spec.is_custom:
         resolved_path = (db_path or spec.db_path or "").strip()
         if resolved_path:
-            return query_local_db(
+            hits = query_local_db(
                 sequence,
                 provider=prov,
                 db_path=resolved_path,
                 hitlist_size=hitlist_size,
             )
+            _cache_put(cache_key, prov, cache_db, hits)
+            return hits
         if spec.api_url:
-            return query_custom_api(
+            hits = query_custom_api(
                 sequence,
                 api_url=spec.api_url,
                 hitlist_size=hitlist_size,
             )
+            _cache_put(cache_key, prov, cache_db, hits)
+            return hits
         raise ValueError(f"Özel veritabanı için yol veya API URL tanımlı değil: {provider}")
 
     if prov == "ncbi":
-        return blast_sequence(
+        hits = blast_sequence(
             sequence,
             database=db,
             entrez_query=entrez_query,
             hitlist_size=hitlist_size,
+            api_key=api_key,
         )
-    if prov == "bold":
-        return query_bold(sequence, database=db, hitlist_size=hitlist_size)
-    if prov == "ebi":
-        return query_ebi(sequence, database=db, hitlist_size=hitlist_size)
-    if prov == "ddbj":
-        return query_ddbj(sequence, database=db, hitlist_size=hitlist_size)
-    if prov == "ezbiocloud":
-        return query_ezbiocloud(
+    elif prov == "bold":
+        hits = query_bold(sequence, database=db, hitlist_size=hitlist_size)
+    elif prov == "ebi":
+        hits = query_ebi(sequence, database=db, hitlist_size=hitlist_size)
+    elif prov == "ddbj":
+        hits = query_ddbj(sequence, database=db, hitlist_size=hitlist_size)
+    elif prov == "ezbiocloud":
+        hits = query_ezbiocloud(
             sequence,
             database=db,
             api_key=api_key,
             db_path=db_path,
             hitlist_size=hitlist_size,
         )
-    # Local providers: unite, silva, gtdb
-    return query_local_db(
-        sequence,
-        provider=prov,
-        db_path=db_path,
-        hitlist_size=hitlist_size,
-    )
+    else:
+        # Local providers: unite, silva, gtdb
+        hits = query_local_db(
+            sequence,
+            provider=prov,
+            db_path=db_path,
+            hitlist_size=hitlist_size,
+        )
+
+    _cache_put(cache_key, prov, cache_db, hits)
+    return hits

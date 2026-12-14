@@ -20,7 +20,14 @@
 - **Sanger (`.ab1`) & FASTQ Quality Control (`qc`)**: Computes read length, Mean QV, Median QV, Q20%, Q30%, CRL20 (Contiguous Read Length at Q≥20), Clean Peak %, and ambiguous (`N`) base counts with customizable pass/fail thresholds and formatted `.txt` reports.
 - **Trace-Based Base Re-calling (`recall`)**: Applies phase-tracking and second-derivative curvature scoring directly on `DATA 9–12` chromatogram traces to rescue low-quality reads, outputting updated `.ab1`, `.fasta`, `.fastq`, and summary files into `base_recall/`.
 - **Batch Format Conversion (`convert`)**: Converts `.ab1` → `.fasta` (with optional `--min-q` quality trimming), `.ab1` → `.fastq`, and `.fasta`/`.fas`/`.fa`/`.fna` → `.fastq` (with configurable `--default-q` Phred score) for single files or entire directories.
-- **Multi-Database Parallel BLAST → Styled Excel (`.xlsx`) Reports (`blast`)**: Queries **8 built-in providers** (NCBI BLAST, BOLD Systems, EMBL-EBI ENA, DDBJ, UNITE, SILVA, GTDB, EzBioCloud) plus **user-defined custom BLAST databases** (local FASTA/BLAST DB or remote REST API). Uses CPU-scaled parallel querying via `ThreadPoolExecutor` (`--workers`) and generates color-coded Excel workbooks with a `Summary` sheet and per-sample Top-N hit sheets.
+- **Forward / Reverse Pairwise Assembly (`assemble`)**: Pairs forward (`_F`) and reverse (`_R`) Sanger reads, performs reverse-complement overlap alignment with quality-weighted base resolution, and exports consensus `.fasta`/`.fastq` sequences.
+- **Variant Calling & Heterozygous Peak Detection (`variant`)**: Calls SNPs, indels, and heterozygous secondary peaks from `.ab1` chromatograms against a reference FASTA, exporting results as `.tsv`, `.vcf`, or styled `.xlsx`.
+- **Interactive HTML QC Report (`report`)**: Generates a self-contained interactive HTML5 dashboard with SVG quality distributions and per-sample metrics.
+- **Multi-Database Parallel BLAST → Styled Excel (`.xlsx`) Reports (`blast`)**: Queries **8 built-in providers** (NCBI BLAST, BOLD Systems, EMBL-EBI ENA, DDBJ, UNITE, SILVA, GTDB, EzBioCloud) plus **user-defined custom BLAST databases** (local FASTA/BLAST DB or remote REST API). Uses CPU-scaled parallel querying (`--workers`), a built-in **SQLite BLAST cache** to avoid redundant remote lookups, and generates color-coded Excel workbooks with a `Summary` sheet and per-sample Top-N hit sheets.
+- **Rust-Accelerated Core (`sanger-core` via PyO3)**: Optional compiled Rust backend (`abi3-py39`) with automatic pure-Python fallback:
+  - **96-well QC + FASTQ**: **40.8x** faster throughput
+  - **96-file Base Recall**: completes in **<1s**
+  - **Local FASTA Search**: 2-bit k-mer pre-filtering + banded Smith-Waterman alignment
 - **Interactive Folder Explorer & Settings**: Navigate directories right from the interactive menu (`ls`/`dir`, `..`, `cd <path>`, subfolder entry `d1`/`d2`, `mkdir`, hidden files toggle) and manage language, custom BLAST databases, and BLAST contact email without leaving the CLI.
 - **Full Bilingual Experience (`en` / `tr`)**: Both the interactive/CLI interface and all generated outputs (QC `.txt` reports and BLAST `.xlsx` sheets) are localized in English and Turkish.
 
@@ -83,6 +90,15 @@ pip install -e .
 ```
 
 ---
+
+## Docker (GitHub Packages)
+
+Runs on Linux and macOS (incl. Apple Silicon) via Docker:
+
+```bash
+docker pull ghcr.io/bertan-y/sanger-cli:2.0.0
+docker run --rm -v "$PWD":/data ghcr.io/bertan-y/sanger-cli:2.0.0 --help
+```
 
 ## Quick Start — Interactive Mode
 

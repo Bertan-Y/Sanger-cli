@@ -1,6 +1,6 @@
 """sanger-cli: Sanger dizileme (.ab1) kalite kontrol, base recall, format dönüşümü ve NCBI BLAST aracı."""
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 from .ab1_io import (
     FASTA_EXTENSIONS,
@@ -26,6 +26,15 @@ from .qc import (
 )
 from .recall import RecallParams, RecallResult, recall_ab1
 from .blast_excel import BlastHit, blast_sequence, export_blast_excel, run_blast_batch
+from .assemble import ConsensusResult, assemble_pair, batch_assemble, pair_reads
+from .variant import (
+    VariantCall,
+    call_variants_from_file,
+    export_variants_excel,
+    export_variants_tsv,
+    export_variants_vcf,
+)
+from .report import generate_html_report
 
 __all__ = [
     "__version__",
@@ -54,4 +63,14 @@ __all__ = [
     "blast_sequence",
     "export_blast_excel",
     "run_blast_batch",
+    "ConsensusResult",
+    "pair_reads",
+    "assemble_pair",
+    "batch_assemble",
+    "VariantCall",
+    "call_variants_from_file",
+    "export_variants_tsv",
+    "export_variants_vcf",
+    "export_variants_excel",
+    "generate_html_report",
 ]

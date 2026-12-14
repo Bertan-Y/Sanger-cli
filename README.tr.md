@@ -20,7 +20,14 @@
 - **Sanger (`.ab1`) ve FASTQ Kalite Kontrolü (`qc`)**: Dizi uzunluğu, Mean QV, Median QV, Q20%, Q30%, CRL20 (Q≥20 kesintisiz okuma uzunluğu), Clean Peak % ve belirsiz (`N`) baz sayılarını hesaplar; özelleştirilebilir eşiklerle IYI/KOTU (PASS/FAIL) `.txt` raporları üretir.
 - **Kromatogram Tabanlı Base Re-calling (`recall`)**: Düşük kaliteli kromatogramları kurtarmak için `DATA 9–12` izleri üzerinde faz takibi ve ikinci türev eğrilik skorlaması uygular; güncellenmiş `.ab1`, `.fasta`, `.fastq` ve özet dosyalarını `base_recall/` klasörüne yazar.
 - **Toplu Format Dönüşümü (`convert`)**: Tekli dosyalar veya tüm klasör için `.ab1` → `.fasta` (isteğe bağlı `--min-q` kalite kırpma ile), `.ab1` → `.fastq` ve `.fasta`/`.fas`/`.fa`/`.fna` → `.fastq` (ayarlanabilir `--default-q` Phred skoru ile) dönüşümü yapar.
-- **Çoklu Veritabanlı Paralel BLAST → Stilli Excel (`.xlsx`) Raporları (`blast`)**: **8 yerleşik sağlayıcı** (NCBI BLAST, BOLD Systems, EMBL-EBI ENA, DDBJ, UNITE, SILVA, GTDB, EzBioCloud) ve **kullanıcı tanımlı özel BLAST veritabanları** (yerel FASTA/BLAST DB veya uzak REST API) ile çalışır. `ThreadPoolExecutor` (`--workers`) ile CPU ölçekli paralel sorgulama yapar; `Özet` sayfası ve örnek başına Top-N eşleşme sayfaları içeren renkli Excel raporları oluşturur.
+- **İleri / Geri Okuma Birleştirme (`assemble`)**: İleri (`_F`) ve geri (`_R`) Sanger okumalarını otomatik eşleştirir, ters-tümleyen çakışma hizalaması ve kalite ağırlıklı konsensüs çözümlemesi ile `.fasta`/`.fastq` çıktısı üretir.
+- **Varyant Çağrısı ve Heterozigot Pik Tespiti (`variant`)**: `.ab1` kromatogramlarını referans FASTA'ya karşı hizalayarak SNP, indel ve heterozigot ikincil pikleri tespit eder; `.tsv`, `.vcf` veya stilli `.xlsx` olarak dışa aktarır.
+- **İnteraktif HTML QC Raporu (`report`)**: SVG kalite dağılım grafikleri ve örnek bazlı metrikler içeren tek dosyalık interaktif HTML5 raporu oluşturur.
+- **Çoklu Veritabanlı Paralel BLAST → Stilli Excel (`.xlsx`) Raporları (`blast`)**: **8 yerleşik sağlayıcı** (NCBI BLAST, BOLD Systems, EMBL-EBI ENA, DDBJ, UNITE, SILVA, GTDB, EzBioCloud) ve **kullanıcı tanımlı özel BLAST veritabanları** (yerel FASTA/BLAST DB veya uzak REST API) ile çalışır. `--workers` ile paralel sorgulama ve yerleşik **SQLite BLAST önbelleği** kullanır; `Özet` sayfası ve örnek başına Top-N eşleşme sayfaları içeren renkli Excel raporları oluşturur.
+- **Rust Hızlandırmalı Çekirdek (`sanger-core` / PyO3)**: Otomatik saf Python fallback desteğine sahip derlenmiş Rust motoru (`abi3-py39`):
+  - **96 kuyucuklu QC + FASTQ**: **40.8x** hızlanma
+  - **96 dosya Base Recall**: **<1s** içinde tamamlanma
+  - **Yerel FASTA Arama**: 2-bit k-mer ön filtreleme + Smith-Waterman lokal hizalama
 - **Etkileşimli Klasör Gezgini ve Ayarlar**: Ana menüden çıkmadan klasörler arasında gezinin (`ls`/`dir`, `..`, `cd <yol>`, alt klasöre giriş `d1`/`d2`, `mkdir`, gizli dosyaları göster/gizle) ve dil, özel BLAST veritabanı ve BLAST e-posta ayarlarını yönetin.
 - **Tam Çift Dilli Deneyim (`tr` / `en`)**: Hem CLI arayüzü hem de üretilen tüm çıktı dosyaları (`.txt` QC raporları ve `.xlsx` Excel sayfaları) Türkçe ve İngilizce olarak desteklenir.
 
@@ -83,6 +90,15 @@ pip install -e .
 ```
 
 ---
+
+## Docker (GitHub Packages)
+
+Docker ile Linux ve macOS'ta (Apple Silicon dahil) çalışır:
+
+```bash
+docker pull ghcr.io/bertan-y/sanger-cli:2.0.0
+docker run --rm -v "$PWD":/data ghcr.io/bertan-y/sanger-cli:2.0.0 --help
+```
 
 ## Hızlı Başlangıç — Etkileşimli Mod
 

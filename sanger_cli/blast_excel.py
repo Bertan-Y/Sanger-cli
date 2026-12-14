@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import re
+import shutil
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -15,12 +16,16 @@ import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from .i18n import t
+from .i18n import get_lang, t
 import requests
 
 from .qc import SampleQC
 
 NCBI_BLAST_URL = "https://blast.ncbi.nlm.nih.gov/Blast.cgi"
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_NCBI_RATE_LOCK = threading.Lock()
+_LAST_NCBI_REQUEST_TS = 0.0
 
 SUPPORTED_DATABASES: Dict[str, Tuple[str, str]] = {
     "nt": ("nt", "Nucleotide collection (Tüm organizmalar)"),
@@ -75,6 +80,7 @@ class SampleBlastResult:
     crl20: Optional[int] = None
     clean_peak_pct: Optional[float] = None
     qc_status: str = "-"
+    taxonomic_warning: str = ""
 
 
 def parse_species_and_strain(hit_def: str) -> Tuple[str, str]:
@@ -117,6 +123,18 @@ def parse_species_and_strain(hit_def: str) -> Tuple[str, str]:
     return species or "-", strain
 
 
+def _ncbi_rate_wait(has_api_key: bool) -> None:
+    """Enforce NCBI rate limit: 0.34s with API key, 1.0s without."""
+    global _LAST_NCBI_REQUEST_TS
+    min_interval = 0.34 if has_api_key else 1.0
+    with _NCBI_RATE_LOCK:
+        now = time.monotonic()
+        elapsed = now - _LAST_NCBI_REQUEST_TS
+        if _LAST_NCBI_REQUEST_TS > 0.0 and elapsed < min_interval:
+            time.sleep(min_interval - elapsed)
+        _LAST_NCBI_REQUEST_TS = time.monotonic()
+
+
 def _submit_qblast(
     sequence: str,
     database: str = "nt",
@@ -124,14 +142,15 @@ def _submit_qblast(
     hitlist_size: int = 10,
     timeout: int = 30,
     email: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> Tuple[str, int]:
     """Submit a sequence to NCBI QBLAST and return (RID, RTOE)."""
-    db_name = SUPPORTED_DATABASES.get(database, (database, ""))[0]
-    resolved_email = (email or "").strip()
-    if not resolved_email:
-        from .blast_providers import get_saved_email
+    from .blast_providers import _get_http_session, get_ncbi_api_key, get_saved_email
 
-        resolved_email = get_saved_email()
+    db_name = SUPPORTED_DATABASES.get(database, (database, ""))[0]
+    resolved_email = (email or "").strip() or get_saved_email()
+    resolved_api_key = (api_key or "").strip() or (get_ncbi_api_key() or "")
+
     payload = {
         "CMD": "Put",
         "PROGRAM": "blastn",
@@ -143,8 +162,14 @@ def _submit_qblast(
     }
     if entrez_query:
         payload["ENTREZ_QUERY"] = entrez_query
+    if resolved_api_key:
+        payload["api_key"] = resolved_api_key
 
-    resp = requests.post(NCBI_BLAST_URL, data=payload, timeout=timeout)
+    _ncbi_rate_wait(bool(resolved_api_key))
+    if requests.post is not _ORIG_REQUESTS_POST:
+        resp = requests.post(NCBI_BLAST_URL, data=payload, timeout=timeout)
+    else:
+        resp = _get_http_session().post(NCBI_BLAST_URL, data=payload, timeout=timeout)
     resp.raise_for_status()
     text = resp.text
 
@@ -164,22 +189,30 @@ def _poll_qblast(
     poll_interval: int = 7,
     max_wait_seconds: int = 300,
     timeout: int = 30,
+    api_key: Optional[str] = None,
 ) -> str:
     """Poll NCBI QBLAST until XML results are ready."""
+    from .blast_providers import _get_http_session, get_ncbi_api_key
+
+    resolved_api_key = (api_key or "").strip() or (get_ncbi_api_key() or "")
     time.sleep(max(5, min(initial_wait, 15)))
     elapsed = initial_wait
 
     while elapsed <= max_wait_seconds:
         try:
-            resp = requests.get(
-                NCBI_BLAST_URL,
-                params={
-                    "CMD": "Get",
-                    "RID": rid,
-                    "FORMAT_TYPE": "XML",
-                },
-                timeout=timeout,
-            )
+            params: Dict[str, str] = {
+                "CMD": "Get",
+                "RID": rid,
+                "FORMAT_TYPE": "XML",
+            }
+            if resolved_api_key:
+                params["api_key"] = resolved_api_key
+
+            _ncbi_rate_wait(bool(resolved_api_key))
+            if requests.get is not _ORIG_REQUESTS_GET:
+                resp = requests.get(NCBI_BLAST_URL, params=params, timeout=timeout)
+            else:
+                resp = _get_http_session().get(NCBI_BLAST_URL, params=params, timeout=timeout)
             resp.raise_for_status()
             body = resp.text
 
@@ -198,6 +231,10 @@ def _poll_qblast(
         elapsed += poll_interval
 
     raise TimeoutError(f"NCBI BLAST zaman aşımı ({max_wait_seconds}s, RID={rid}).")
+
+
+ncbi_submit_qblast = _submit_qblast
+ncbi_poll_qblast = _poll_qblast
 
 
 def _parse_blast_xml(xml_text: str, max_hits: int = 10) -> List[BlastHit]:
@@ -261,6 +298,7 @@ def blast_sequence(
     hitlist_size: int = 10,
     max_retries: int = 2,
     email: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> List[BlastHit]:
     """Query NCBI BLAST for a DNA sequence and return up to `hitlist_size` BlastHits."""
     clean_seq = re.sub(r"[^ACGTNacgtn]", "", sequence)
@@ -276,8 +314,13 @@ def blast_sequence(
                 entrez_query=entrez_query,
                 hitlist_size=hitlist_size,
                 email=email,
+                api_key=api_key,
             )
-            xml_text = _poll_qblast(rid, initial_wait=max(6, min(rtoe, 12)))
+            xml_text = _poll_qblast(
+                rid,
+                initial_wait=max(6, min(rtoe, 12)),
+                api_key=api_key,
+            )
             return _parse_blast_xml(xml_text, max_hits=hitlist_size)
         except Exception as exc:
             last_err = exc
@@ -362,6 +405,7 @@ def export_blast_excel(
         t("blast.sum.col.top1_cov"),
         t("blast.sum.col.top1_eval"),
         t("blast.sum.col.error"),
+        "Taksonomik Uyarı" if get_lang() == "tr" else "Taxonomic Warning",
     ]
     ws_summary.append(summary_headers)
 
@@ -409,6 +453,7 @@ def export_blast_excel(
                     top.query_cover_pct,
                     top.evalue,
                     res.error or "-",
+                    res.taxonomic_warning or "-",
                 ]
             )
         else:
@@ -428,6 +473,7 @@ def export_blast_excel(
                     0.0,
                     "-",
                     res.error or "-",
+                    res.taxonomic_warning or "-",
                 ]
             )
 
@@ -492,6 +538,27 @@ def export_blast_excel(
     return out_path
 
 
+def compute_taxonomic_warning(hits: Sequence[BlastHit]) -> str:
+    """Flag potential species complex / taxonomic ambiguity within 1.0% of top hit identity."""
+    if not hits:
+        return ""
+    top_id = hits[0].identity_pct
+    close_species: List[str] = []
+    seen: set[str] = set()
+    for hit in hits:
+        if (top_id - hit.identity_pct) <= 1.0:
+            sp = (hit.species or "").strip()
+            if sp and sp != "-" and sp not in seen:
+                seen.add(sp)
+                close_species.append(sp)
+    if len(close_species) > 1:
+        preview = ", ".join(close_species[:4])
+        if len(close_species) > 4:
+            preview += ", ..."
+        return f"Species complex / ambiguous ({preview})"
+    return ""
+
+
 def _build_sample_result(
     name: str,
     seq: str,
@@ -519,6 +586,7 @@ def _build_sample_result(
         crl20=crl20,
         clean_peak_pct=clean_peak_pct,
         qc_status=qc_status,
+        taxonomic_warning=compute_taxonomic_warning(hits),
     )
 
 
@@ -536,50 +604,98 @@ def run_blast_batch(
     workers: Optional[int] = None,
 ) -> Tuple[List[SampleBlastResult], Path]:
     """Run BLAST/identification for (sample_name, sequence) pairs concurrently and export to Excel."""
-    from .blast_providers import compute_workers, get_provider_spec, query_provider
+    from . import _backend
+    from .blast_providers import (
+        _is_blast_db,
+        compute_workers,
+        get_provider_spec,
+        match_fasta_batch,
+        query_provider,
+    )
 
     prov = (provider or "ncbi").strip().lower()
     spec = get_provider_spec(prov)
     resolved_db = database or (spec.default_db if spec else "nt")
     resolved_db_path = db_path or (spec.db_path if spec and spec.is_custom else None)
     total = len(samples)
-    effective_workers = compute_workers(prov, total, workers=workers)
     ordered_results: List[Optional[SampleBlastResult]] = [None] * total
-    progress_lock = threading.Lock()
-    completed = 0
 
-    def _run_one(idx: int, name: str, seq: str) -> Tuple[int, SampleBlastResult]:
-        nonlocal completed
-        qc = qc_map.get(name) if qc_map else None
+    _fasta_exts = {".fasta", ".fas", ".fa", ".fna", ".gz"}
+    use_rust_fasta_batch = False
+    db_p: Optional[Path] = None
+    if (
+        total > 0
+        and workers is None
+        and prov != "ncbi"
+        and resolved_db_path
+        and _backend.is_rust_active()
+    ):
+        candidate_p = Path(resolved_db_path).expanduser()
+        if (
+            candidate_p.is_file()
+            and candidate_p.suffix.lower() in _fasta_exts
+            and not _is_blast_db(str(candidate_p))
+            and not shutil.which("blastn")
+            and not shutil.which("vsearch")
+        ):
+            use_rust_fasta_batch = True
+            db_p = candidate_p
+
+    if use_rust_fasta_batch and db_p is not None:
         try:
-            if prov == "ncbi":
-                hits = blast_sequence(
-                    seq,
-                    database=resolved_db,
-                    entrez_query=entrez_query,
-                    hitlist_size=hitlist_size,
-                )
-            else:
-                hits = query_provider(
-                    seq,
-                    provider=prov,
-                    database=resolved_db,
-                    entrez_query=entrez_query,
-                    hitlist_size=hitlist_size,
-                    db_path=resolved_db_path,
-                    api_key=api_key,
-                )
-            res = _build_sample_result(name, seq, hits, None, qc)
+            batch_hits = match_fasta_batch(
+                [seq for _, seq in samples],
+                db_p,
+                provider=prov,
+                hitlist_size=hitlist_size,
+            )
+            for idx, ((name, seq), hits) in enumerate(zip(samples, batch_hits)):
+                qc = qc_map.get(name) if qc_map else None
+                ordered_results[idx] = _build_sample_result(name, seq, hits, None, qc)
+                if progress_cb:
+                    progress_cb(idx + 1, total, name)
         except Exception as exc:
-            res = _build_sample_result(name, seq, [], str(exc), qc)
+            for idx, (name, seq) in enumerate(samples):
+                qc = qc_map.get(name) if qc_map else None
+                ordered_results[idx] = _build_sample_result(name, seq, [], str(exc), qc)
+                if progress_cb:
+                    progress_cb(idx + 1, total, name)
+    elif total > 0:
+        effective_workers = compute_workers(prov, total, workers=workers)
+        progress_lock = threading.Lock()
+        completed = 0
 
-        if progress_cb:
-            with progress_lock:
-                completed += 1
-                progress_cb(completed, total, name)
-        return idx, res
+        def _run_one(idx: int, name: str, seq: str) -> Tuple[int, SampleBlastResult]:
+            nonlocal completed
+            qc = qc_map.get(name) if qc_map else None
+            try:
+                if prov == "ncbi":
+                    hits = blast_sequence(
+                        seq,
+                        database=resolved_db,
+                        entrez_query=entrez_query,
+                        hitlist_size=hitlist_size,
+                    )
+                else:
+                    hits = query_provider(
+                        seq,
+                        provider=prov,
+                        database=resolved_db,
+                        entrez_query=entrez_query,
+                        hitlist_size=hitlist_size,
+                        db_path=resolved_db_path,
+                        api_key=api_key,
+                    )
+                res = _build_sample_result(name, seq, hits, None, qc)
+            except Exception as exc:
+                res = _build_sample_result(name, seq, [], str(exc), qc)
 
-    if total > 0:
+            if progress_cb:
+                with progress_lock:
+                    completed += 1
+                    progress_cb(completed, total, name)
+            return idx, res
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
             futures = [
                 executor.submit(_run_one, idx, name, seq)

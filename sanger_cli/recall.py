@@ -4,26 +4,40 @@ from __future__ import annotations
 
 import math
 import statistics
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
-from Bio.Seq import Seq
-from Bio.SeqRecord import SeqRecord
-from Bio import SeqIO
-
-from .i18n import t
-
+from . import _backend
 from .ab1_io import (
     ETYPE_CHAR,
     ETYPE_FLOAT,
     ETYPE_SHORT,
     AbifRecord,
-    ab1_to_fasta,
-    ab1_to_fastq,
+    format_fasta,
+    format_fastq,
     read_ab1,
     write_updated_ab1,
 )
+from .i18n import t
+
+_BASELINE_HALF_WIN = 25
+
+_IUPAC_MAP: Dict[Tuple[str, str], str] = {
+    ("A", "G"): "R",
+    ("G", "A"): "R",
+    ("C", "T"): "Y",
+    ("T", "C"): "Y",
+    ("G", "C"): "S",
+    ("C", "G"): "S",
+    ("A", "T"): "W",
+    ("T", "A"): "W",
+    ("G", "T"): "K",
+    ("T", "G"): "K",
+    ("A", "C"): "M",
+    ("C", "A"): "M",
+}
 
 
 @dataclass
@@ -41,6 +55,9 @@ class RecallParams:
     min_amp: int = 20
     win_left: float = 0.38
     win_right: float = 0.42
+    baseline_subtract: bool = False
+    smooth: bool = False
+    mixed_peak_ratio: float = 0.0
 
 
 @dataclass
@@ -56,6 +73,58 @@ class RecallResult:
     recalled_len: int
     rescued_len: int
     estimated_spacing: float
+    mixed_peak_count: int = 0
+
+
+def _baseline_subtract_trace(trace: List[int]) -> List[int]:
+    """Subtract rolling-window minimum baseline from a single trace channel."""
+    n = len(trace)
+    if n == 0:
+        return []
+    out: List[int] = []
+    dq: deque[int] = deque()
+    init_end = min(n - 1, _BASELINE_HALF_WIN)
+    for idx in range(init_end + 1):
+        while dq and trace[dq[-1]] >= trace[idx]:
+            dq.pop()
+        dq.append(idx)
+
+    for i in range(n):
+        right = i + _BASELINE_HALF_WIN
+        if right < n and right > init_end:
+            while dq and trace[dq[-1]] >= trace[right]:
+                dq.pop()
+            dq.append(right)
+        left = i - _BASELINE_HALF_WIN
+        while dq and dq[0] < left:
+            dq.popleft()
+        base = trace[dq[0]] if dq else 0
+        val = trace[i] - base
+        out.append(val if val > 0 else 0)
+    return out
+
+
+def _savgol_smooth_trace(trace: List[int]) -> List[int]:
+    """Apply 5-point Savitzky-Golay smoothing ([-3, 12, 17, 12, -3] / 35)."""
+    n = len(trace)
+    if n < 5:
+        return list(trace)
+    out = list(trace)
+    for i in range(2, n - 2):
+        num = (
+            -3 * trace[i - 2]
+            + 12 * trace[i - 1]
+            + 17 * trace[i]
+            + 12 * trace[i + 1]
+            - 3 * trace[i + 2]
+        )
+        out[i] = int(round(num / 35.0))
+    return out
+
+
+def _iupac_code(b1: str, b2: str) -> Optional[str]:
+    """Map two distinct DNA bases to their IUPAC ambiguity code."""
+    return _IUPAC_MAP.get((b1.upper(), b2.upper()))
 
 
 def _estimate_spacing(ploc: List[int], params: RecallParams) -> float:
@@ -82,12 +151,25 @@ def _estimate_phred(amp1: int, amp2: int, min_amp: int) -> int:
         return 2
 
     ratio = max(0.0, amp2) / max(1.0, float(amp1))
-    # Purity component (0..1): 1 when secondary peak is 0, drops as ratio approaches 1
     purity = max(0.0, 1.0 - ratio)
-    # Signal strength component (0..1)
     snr_score = min(1.0, math.log10(max(1.0, float(amp1))) / 3.3)
     qv = int(round(6.0 + 38.0 * (0.65 * purity + 0.35 * snr_score)))
     return max(2, min(45, qv))
+
+
+def _dict_to_recall_result(d: dict) -> RecallResult:
+    return RecallResult(
+        source_path=Path(d["source_path"]),
+        recalled_ab1=Path(d["recalled_ab1"]),
+        recalled_fasta=Path(d["recalled_fasta"]),
+        recalled_fastq=Path(d["recalled_fastq"]),
+        rescued_fasta=Path(d["rescued_fasta"]) if d.get("rescued_fasta") else None,
+        original_len=int(d["original_len"]),
+        recalled_len=int(d["recalled_len"]),
+        rescued_len=int(d["rescued_len"]),
+        estimated_spacing=float(d["estimated_spacing"]),
+        mixed_peak_count=int(d.get("mixed_peak_count", 0)),
+    )
 
 
 def recall_ab1(
@@ -98,19 +180,47 @@ def recall_ab1(
     """Perform phase-tracking + 2nd-derivative base re-calling on an .ab1 file."""
     cfg = params or RecallParams()
     src = Path(ab1_path)
+
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "recall_ab1_py"):
+        out_str = str(out_dir) if out_dir is not None else None
+        d = core.recall_ab1_py(
+            str(src),
+            out_dir=out_str,
+            start_mode=cfg.start_mode,
+            start_point=cfg.start_point,
+            end_point=cfg.end_point,
+            target_spacing=cfg.target_spacing,
+            min_spacing=cfg.min_spacing,
+            max_spacing=cfg.max_spacing,
+            adapt_rate=cfg.adapt_rate,
+            curv_weight=cfg.curv_weight,
+            min_amp=cfg.min_amp,
+            win_left=cfg.win_left,
+            win_right=cfg.win_right,
+            baseline_subtract=cfg.baseline_subtract,
+            smooth=cfg.smooth,
+            mixed_peak_ratio=cfg.mixed_peak_ratio,
+        )
+        return _dict_to_recall_result(d)
+
     rec: AbifRecord = read_ab1(src)
 
-    if len(rec.raw_traces) < 4 or any(len(t) < 10 for t in rec.raw_traces):
+    if len(rec.raw_traces) < 4 or any(len(tr) < 10 for tr in rec.raw_traces):
         raise ValueError(t("recall.err.no_traces", filename=src.name))
 
-    traces = rec.raw_traces  # 4 channels corresponding to FWO_1
+    traces = [list(tr) for tr in rec.raw_traces[:4]]
+    if cfg.baseline_subtract:
+        traces = [_baseline_subtract_trace(tr) for tr in traces]
+    if cfg.smooth:
+        traces = [_savgol_smooth_trace(tr) for tr in traces]
+
     fwo = rec.fwo if len(rec.fwo) == 4 else "GATC"
-    trace_len = min(len(t) for t in traces)
+    trace_len = min(len(tr) for tr in traces)
 
     spacing = _estimate_spacing(rec.peak_locations, cfg)
     init_spacing = spacing
 
-    # Prepare existing prefix if continuing after_last_called
     orig_len = len(rec.sequence)
     if cfg.start_mode == "after_last_called" and orig_len > 0 and rec.peak_locations:
         seq_chars: List[str] = list(rec.sequence)
@@ -154,6 +264,7 @@ def recall_ab1(
     end_pos = min(float(trace_len - 2), end_pos)
 
     rescued_chars: List[str] = []
+    mixed_peak_count = 0
 
     while pos < end_pos:
         w_left = max(1, int(round(pos - cfg.win_left * spacing)))
@@ -161,24 +272,23 @@ def recall_ab1(
         if w_left > w_right:
             break
 
-        best_per_ch: List[Tuple[float, int, int]] = []  # (score, amp, t_idx)
+        best_per_ch: List[Tuple[float, int, int]] = []
         for ch in range(4):
             tr = traces[ch]
             best_score = -1e18
             best_t = w_left
             best_amp = tr[w_left]
-            for t in range(w_left, w_right + 1):
-                amp = tr[t]
-                d2 = tr[t + 1] - 2 * amp + tr[t - 1]
+            for idx in range(w_left, w_right + 1):
+                amp = tr[idx]
+                d2 = tr[idx + 1] - 2 * amp + tr[idx - 1]
                 curv = -d2 if d2 < 0 else 0
                 score = float(amp) + cfg.curv_weight * float(curv)
                 if score > best_score:
                     best_score = score
-                    best_t = t
+                    best_t = idx
                     best_amp = amp
             best_per_ch.append((best_score, best_amp, best_t))
 
-        # Rank channels by combined score
         ranked = sorted(
             [(best_per_ch[c][0], best_per_ch[c][1], best_per_ch[c][2], c) for c in range(4)],
             key=lambda x: x[0],
@@ -195,10 +305,24 @@ def recall_ab1(
             pos = pos + spacing
             prev_peak = None
         else:
-            base = fwo[ch1]
+            b1 = fwo[ch1]
+            p2_base = fwo[ch2]
+            if (
+                cfg.mixed_peak_ratio > 0.0
+                and amp1 > 0
+                and amp2 > 0
+                and (float(amp2) / float(amp1)) >= cfg.mixed_peak_ratio
+            ):
+                iupac = _iupac_code(b1, p2_base)
+                if iupac is not None:
+                    base = iupac
+                    mixed_peak_count += 1
+                else:
+                    base = b1
+            else:
+                base = b1
             peak_pos = t1
             qv = _estimate_phred(amp1, amp2, cfg.min_amp)
-            p2_base = fwo[ch2]
 
             if prev_peak is not None:
                 step = float(peak_pos - prev_peak)
@@ -252,19 +376,15 @@ def recall_ab1(
     }
 
     write_updated_ab1(src, recalled_ab1, updates)
-    ab1_to_fasta(recalled_ab1, out_path=recalled_fasta, min_q=0)
-    ab1_to_fastq(recalled_ab1, out_path=recalled_fastq)
+    recalled_fasta.write_text(format_fasta(rec.sample_id, new_seq), encoding="utf-8")
+    recalled_fastq.write_text(format_fastq(rec.sample_id, new_seq, pcon_list), encoding="utf-8")
 
     rescued_fasta: Optional[Path] = None
     if cfg.start_mode == "after_last_called":
         rescued_fasta = fasta_dir / f"{stem}_kurtarilan_kisim.fasta"
         rescued_seq = "".join(rescued_chars)
-        rec_out = SeqRecord(
-            Seq(rescued_seq),
-            id=f"{rec.sample_id}_kurtarilan",
-            description=f"rescued_bases={len(rescued_seq)}",
-        )
-        SeqIO.write(rec_out, str(rescued_fasta), "fasta")
+        header = f"{rec.sample_id}_kurtarilan rescued_bases={len(rescued_seq)}"
+        rescued_fasta.write_text(format_fasta(header, rescued_seq), encoding="utf-8")
 
     return RecallResult(
         source_path=src,
@@ -276,4 +396,38 @@ def recall_ab1(
         recalled_len=len(new_seq),
         rescued_len=len(rescued_chars),
         estimated_spacing=round(init_spacing, 2),
+        mixed_peak_count=mixed_peak_count,
     )
+
+
+def batch_recall_ab1(
+    paths: Sequence[Union[str, Path]],
+    params: Optional[RecallParams] = None,
+    out_dir: Optional[Union[str, Path]] = None,
+) -> List[RecallResult]:
+    """Run `recall_ab1` in parallel (Rust/Rayon) or sequentially (Python) across multiple files."""
+    cfg = params or RecallParams()
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "batch_recall_ab1_py"):
+        out_str = str(out_dir) if out_dir is not None else None
+        raw_list = core.batch_recall_ab1_py(
+            [str(p) for p in paths],
+            out_dir=out_str,
+            start_mode=cfg.start_mode,
+            start_point=cfg.start_point,
+            end_point=cfg.end_point,
+            target_spacing=cfg.target_spacing,
+            min_spacing=cfg.min_spacing,
+            max_spacing=cfg.max_spacing,
+            adapt_rate=cfg.adapt_rate,
+            curv_weight=cfg.curv_weight,
+            min_amp=cfg.min_amp,
+            win_left=cfg.win_left,
+            win_right=cfg.win_right,
+            baseline_subtract=cfg.baseline_subtract,
+            smooth=cfg.smooth,
+            mixed_peak_ratio=cfg.mixed_peak_ratio,
+        )
+        return [_dict_to_recall_result(d) for d in raw_list]
+
+    return [recall_ab1(p, params=cfg, out_dir=out_dir) for p in paths]

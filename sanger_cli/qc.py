@@ -7,9 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple, Union
 
-from Bio import SeqIO
-
-from .ab1_io import AbifRecord, read_ab1
+from . import _backend
+from .ab1_io import AbifRecord, parse_fastq, read_ab1
 from .i18n import t
 
 QC_SUPPORTED_EXTENSIONS = (".ab1", ".fastq", ".fq")
@@ -52,6 +51,11 @@ class SampleQC:
 
 def compute_crl20(qualities: Sequence[int], window: int = 20, min_avg_q: float = 20.0) -> int:
     """Compute CRL20: longest contiguous region (bp) where 20-bp sliding window avg Q >= 20."""
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "compute_crl20_py"):
+        q_bytes = [max(0, min(255, int(q))) for q in qualities]
+        return int(core.compute_crl20_py(q_bytes, int(window), float(min_avg_q)))
+
     n = len(qualities)
     if n == 0:
         return 0
@@ -178,16 +182,17 @@ def analyze_fastq(
     """Read a .fastq/.fq file and compute all applicable QC metrics."""
     th = thresholds or QCThresholds()
     path = Path(fastq_path)
-    rec = next(iter(SeqIO.parse(str(path), "fastq")), None)
+    records = parse_fastq(path.read_text(encoding="utf-8", errors="replace"))
 
-    if rec is None:
+    if not records:
         seq = ""
         quals: List[int] = []
         sample_id = path.stem
     else:
-        seq = str(rec.seq).upper()
-        quals = list(rec.letter_annotations.get("phred_quality", []))
-        sample_id = rec.id or path.stem
+        rec_id, raw_seq, raw_quals = records[0]
+        seq = raw_seq.upper()
+        quals = list(raw_quals)
+        sample_id = rec_id or path.stem
 
     (
         length,
@@ -226,17 +231,13 @@ def analyze_fastq(
     )
 
 
-def evaluate_sample(
-    sample_path: Union[str, Path],
+def evaluate_abif_record(
+    rec: AbifRecord,
     thresholds: Optional[QCThresholds] = None,
 ) -> SampleQC:
-    """Read an .ab1 or .fastq/.fq file and compute all QC metrics and pass/fail status."""
-    path = Path(sample_path)
-    if path.suffix.lower() in (".fastq", ".fq"):
-        return analyze_fastq(path, thresholds=thresholds)
-
+    """Compute all QC metrics and pass/fail status from an already-parsed AbifRecord."""
     th = thresholds or QCThresholds()
-    rec = read_ab1(path)
+    path = rec.path
     seq = rec.sequence.upper()
 
     (
@@ -278,6 +279,19 @@ def evaluate_sample(
         passed=(len(fail_reasons) == 0),
         fail_reasons=fail_reasons,
     )
+
+
+def evaluate_sample(
+    sample_path: Union[str, Path],
+    thresholds: Optional[QCThresholds] = None,
+) -> SampleQC:
+    """Read an .ab1 or .fastq/.fq file and compute all QC metrics and pass/fail status."""
+    path = Path(sample_path)
+    if path.suffix.lower() in (".fastq", ".fq"):
+        return analyze_fastq(path, thresholds=thresholds)
+
+    rec = read_ab1(path)
+    return evaluate_abif_record(rec, thresholds=thresholds)
 
 
 def format_qc_report(
@@ -392,6 +406,27 @@ def write_qc_reports(
     return all_report, bad_report
 
 
+def _format_fail_reasons_from_keys(
+    fail_keys: Sequence[str],
+    th: QCThresholds,
+    length: int,
+    mean_qv: float,
+    q20_pct: float,
+    crl20: int,
+) -> List[str]:
+    reasons: List[str] = []
+    for key in fail_keys:
+        if key == "len":
+            reasons.append(t("qc.fail.len", min_len=th.min_len, length=length))
+        elif key == "mean_qv":
+            reasons.append(t("qc.fail.mean_qv", min_mean_qv=th.min_mean_qv, mean_qv=mean_qv))
+        elif key == "q20_pct":
+            reasons.append(t("qc.fail.q20_pct", min_q20_pct=th.min_q20_pct, q20_pct=q20_pct))
+        elif key == "crl20":
+            reasons.append(t("qc.fail.crl20", min_crl20=th.min_crl20, crl20=crl20))
+    return reasons
+
+
 def analyze_files(
     file_paths: Sequence[Union[str, Path]],
     thresholds: Optional[QCThresholds] = None,
@@ -401,7 +436,55 @@ def analyze_files(
     """Evaluate QC for an explicit list of .ab1 / .fastq / .fq files."""
     th = thresholds or QCThresholds()
     paths = [Path(p) for p in file_paths]
-    results = [evaluate_sample(p, thresholds=th) for p in paths]
+
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "analyze_files_qc_py") and paths:
+        raw_list = core.analyze_files_qc_py(
+            [str(p) for p in paths],
+            int(th.min_len),
+            float(th.min_mean_qv),
+            float(th.min_q20_pct),
+            int(th.min_crl20),
+        )
+        results: List[SampleQC] = []
+        for item in raw_list:
+            fail_reasons = _format_fail_reasons_from_keys(
+                item["fail_keys"],
+                th,
+                int(item["length"]),
+                float(item["mean_qv"]),
+                float(item["q20_pct"]),
+                int(item["crl20"]),
+            )
+            results.append(
+                SampleQC(
+                    filename=str(item["filename"]),
+                    sample_id=str(item["sample_id"]),
+                    path=Path(item["path"]),
+                    is_recalled=bool(item["is_recalled"]),
+                    length=int(item["length"]),
+                    mean_qv=float(item["mean_qv"]),
+                    median_qv=float(item["median_qv"]),
+                    q20_bp=int(item["q20_bp"]),
+                    q20_pct=float(item["q20_pct"]),
+                    q30_bp=int(item["q30_bp"]),
+                    q30_pct=float(item["q30_pct"]),
+                    crl20=int(item["crl20"]),
+                    gc_pct=float(item["gc_pct"]),
+                    n_count=int(item["n_count"]),
+                    clean_peak_pct=(
+                        float(item["clean_peak_pct"])
+                        if item["clean_peak_pct"] is not None
+                        else None
+                    ),
+                    spac=float(item["spac"]) if item["spac"] is not None else None,
+                    sn_min=int(item["sn_min"]),
+                    passed=bool(item["passed"]),
+                    fail_reasons=fail_reasons,
+                )
+            )
+    else:
+        results = [evaluate_sample(p, thresholds=th) for p in paths]
 
     reports: Optional[Tuple[Path, Path]] = None
     if write_txt:

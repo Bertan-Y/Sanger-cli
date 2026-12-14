@@ -7,3 +7,10 @@ venv/
 build/
 dist/
 .DS_Store
+# Rust / Maturin build artifacts
+target/
+*.so
+*.pyd
+*.dll
+*.dylib
+wheels/
