@@ -134,15 +134,7 @@ fn compute_clean_peak_pct(rec: &AbifRecord) -> f64 {
     0.0
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_seq_metrics(
-    seq: &str,
-    quals: &[u8],
-    min_len: usize,
-    min_mean_qv: f64,
-    min_q20_pct: f64,
-    min_crl20: usize,
-) -> (
+type QcSeqMetrics = (
     usize,
     f64,
     f64,
@@ -154,7 +146,17 @@ fn compute_seq_metrics(
     f64,
     usize,
     Vec<&'static str>,
-) {
+);
+
+#[allow(clippy::too_many_arguments)]
+fn compute_seq_metrics(
+    seq: &str,
+    quals: &[u8],
+    min_len: usize,
+    min_mean_qv: f64,
+    min_q20_pct: f64,
+    min_crl20: usize,
+) -> QcSeqMetrics {
     let seq_upper = seq.to_ascii_uppercase();
     let length = seq_upper.len();
     let mut q_list: Vec<u8> = quals.iter().copied().take(length).collect();

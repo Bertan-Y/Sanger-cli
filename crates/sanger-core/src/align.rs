@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn test_conflict_resolution_by_phred_quality() {
         let fwd = "ATGCGTACGTAGCTAGCTAGCATGCATGCA";
-        let mut rev_region_bytes = fwd[5..].as_bytes().to_vec();
+        let mut rev_region_bytes = fwd.as_bytes()[5..].to_vec();
         // Introduce a mismatch at position 15 of fwd (index 10 of rev_region)
         rev_region_bytes[10] = if rev_region_bytes[10] == b'G' { b'A' } else { b'G' };
         let rev_region = String::from_utf8(rev_region_bytes).unwrap();
@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn test_conflict_iupac_on_equal_quality() {
         let fwd = "ATGCGTACGTAGCTAGCTAGCATGCATGCA";
-        let mut rev_region_bytes = fwd[5..].as_bytes().to_vec();
+        let mut rev_region_bytes = fwd.as_bytes()[5..].to_vec();
         // Original fwd[15] is 'G'; set rev_region[10] to 'A' -> G/A => 'R'
         assert_eq!(fwd.as_bytes()[15], b'G');
         rev_region_bytes[10] = b'A';

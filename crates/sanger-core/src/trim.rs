@@ -204,9 +204,7 @@ pub fn trim_primers(
     }
 
     let trimmed_seq = String::from_utf8_lossy(&bytes[start..end]).into_owned();
-    let trimmed_quals = if quals.len() == n {
-        quals[start..end].to_vec()
-    } else if quals.len() >= end {
+    let trimmed_quals = if quals.len() == n || quals.len() >= end {
         quals[start..end].to_vec()
     } else {
         Vec::new()
