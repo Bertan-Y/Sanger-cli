@@ -62,6 +62,7 @@ from .variant import (
     export_variants_vcf,
 )
 from .report import generate_html_report
+from .updater import run_self_update
 
 
 def _configure_windows_console() -> None:
@@ -1499,7 +1500,7 @@ def run_interactive(work_dir: Path) -> int:
             print(t("cli.menu.invalid"))
 
 
-_SUBCOMMANDS = frozenset({"qc", "recall", "convert", "blast", "assemble", "variant", "report"})
+_SUBCOMMANDS = frozenset({"qc", "recall", "convert", "blast", "assemble", "variant", "report", "update"})
 
 _MAIN_EPILOG = """\
 Alt Komutlar:
@@ -1886,6 +1887,25 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     p_rep.add_argument("-o", "--out", default="sanger_report.html", metavar="OUT_HTML", help="Çıktı HTML dosyası (varsayılan: sanger_report.html)")
     p_rep.add_argument("--max-traces", type=int, default=96, metavar="N", help="Gömülecek maksimum kromatogram izi (varsayılan: 96)")
 
+    # --- update ---
+    p_upd = subparsers.add_parser(
+        "update",
+        help=t("update.cli.help"),
+        description=t("update.cli.desc"),
+        epilog=(
+            "Örnekler:\n"
+            "  sanger-cli update --check\n"
+            "  sanger-cli update\n"
+            "  sanger-cli update --force --pure-python\n"
+            "  sanger-cli update --source /path/to/sanger-cli\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_upd.add_argument("--check", action="store_true", help=t("update.cli.check_help"))
+    p_upd.add_argument("--force", action="store_true", help=t("update.cli.force_help"))
+    p_upd.add_argument("--pure-python", action="store_true", help=t("update.cli.pure_python_help"))
+    p_upd.add_argument("--source", default=None, metavar="SOURCE", help=t("update.cli.source_help"))
+
     return dict(subparsers.choices)
 
 
@@ -2196,6 +2216,15 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    return run_self_update(
+        check_only=bool(args.check),
+        force=bool(args.force),
+        pure_python=bool(args.pure_python),
+        source=args.source,
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     _configure_windows_console()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -2223,6 +2252,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_variant(sub_args)
         if cmd == "report":
             return _cmd_report(sub_args)
+        if cmd == "update":
+            return _cmd_update(sub_args)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)

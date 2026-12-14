@@ -89,6 +89,20 @@ python -m pip install --upgrade pip
 pip install -e .
 ```
 
+### Güncelleme / Yükseltme
+
+Mevcut `sanger-cli` v2.0+ kurulumunu yerinde güncellemek için:
+
+```bash
+sanger-cli update
+```
+
+Eski sürümlerden (ör. `v1.0.0`) çakışmasız yükseltme yapmak için tek-satır komut:
+
+```bash
+pip install --upgrade https://github.com/Bertan-Y/Sanger-cli/archive/refs/heads/main.zip
+```
+
 ---
 
 ## Docker (GitHub Packages)

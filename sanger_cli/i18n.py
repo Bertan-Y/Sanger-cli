@@ -444,6 +444,25 @@ TR: dict[str, str] = {
     "menu.convert.default_q_prompt": "Varsayılan Phred kalite skoru (default_q) [40]: ",
     "menu.convert.summary_fasta_fastq": "Dönüşüm: .fasta -> fastq/ (default_q={default_q})",
     "menu.convert.report_file": "format_donusum_ozeti.txt",
+    # updater.py & update subcommand
+    "update.checking": "[*] Mevcut sürüm: {current} — güncellemeler kontrol ediliyor...",
+    "update.check_failed": "[!] Güncelleme bilgisi alınamadı (ağ hatası veya release bulunamadı).",
+    "update.available": "[+] Yeni sürüm mevcut: {latest} (mevcut: {current}). Güncellemek için 'sanger-cli update' çalıştırın.",
+    "update.up_to_date": "[+] sanger-cli zaten güncel (sürüm {current}).",
+    "update.installing_source": "[*] Özel kaynaktan güncelleniyor: {source}",
+    "update.installing_target": "[*] Paket güncelleniyor: {target}",
+    "update.git_failed": "[!] Git durumu kontrol edilemedi.",
+    "update.git_dirty": "[!] Çalışma ağacında kaydedilmemiş değişiklikler var ({repo}). Üzerine yazmamak için güncelleme durduruldu; zorlamak için --force kullanın.",
+    "update.git_pulling": "[*] Git deposu güncelleniyor (origin/main): {repo}",
+    "update.git_pull_failed": "[!] 'git pull --ff-only origin main' başarısız oldu.",
+    "update.failed": "[!] Güncelleme başarısız oldu (çıkış kodu: {code}).",
+    "update.verified": "[+] Güncelleme tamamlandı ve doğrulandı: {version}",
+    "update.cli.help": "sanger-cli'ı en son sürüme günceller",
+    "update.cli.desc": "Mevcut Python ortamında sanger-cli paketini kullanıcı ayarlarına dokunmadan günceller.",
+    "update.cli.check_help": "Yalnızca yeni sürüm olup olmadığını kontrol et, kurulum yapma",
+    "update.cli.force_help": "Güncel olsa bile yeniden kur veya kirli git ağacında devam et",
+    "update.cli.pure_python_help": "Derleme sırasında SANGER_CLI_PURE_PYTHON=1 ayarla (Rust uzantısı olmadan)",
+    "update.cli.source_help": "Özel bir pip kurulum kaynağı (URL veya yerel dizin/wheel yolu)",
 }
 
 EN: dict[str, str] = {
@@ -750,6 +769,25 @@ EN: dict[str, str] = {
     "menu.convert.default_q_prompt": "Default Phred quality score (default_q) [40]: ",
     "menu.convert.summary_fasta_fastq": "Conversion: .fasta -> fastq/ (default_q={default_q})",
     "menu.convert.report_file": "format_conversion_summary.txt",
+    # updater.py & update subcommand
+    "update.checking": "[*] Current version: {current} — checking for updates...",
+    "update.check_failed": "[!] Could not fetch update information (network error or no release found).",
+    "update.available": "[+] New version available: {latest} (current: {current}). Run 'sanger-cli update' to upgrade.",
+    "update.up_to_date": "[+] sanger-cli is already up to date (version {current}).",
+    "update.installing_source": "[*] Updating from custom source: {source}",
+    "update.installing_target": "[*] Updating package from: {target}",
+    "update.git_failed": "[!] Failed to check git repository status.",
+    "update.git_dirty": "[!] Working tree has uncommitted changes ({repo}). Aborting to avoid overwriting; pass --force to override.",
+    "update.git_pulling": "[*] Pulling latest changes from origin/main: {repo}",
+    "update.git_pull_failed": "[!] 'git pull --ff-only origin main' failed.",
+    "update.failed": "[!] Update failed (exit code: {code}).",
+    "update.verified": "[+] Update completed and verified: {version}",
+    "update.cli.help": "Update sanger-cli to the latest version",
+    "update.cli.desc": "Update sanger-cli in the active Python environment without touching user config or cache.",
+    "update.cli.check_help": "Check for updates without installing",
+    "update.cli.force_help": "Force reinstall even if up to date, or proceed on dirty git tree",
+    "update.cli.pure_python_help": "Set SANGER_CLI_PURE_PYTHON=1 during build (pure Python mode)",
+    "update.cli.source_help": "Custom pip install source (URL or local path/wheel)",
 }
 
 

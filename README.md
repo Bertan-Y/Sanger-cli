@@ -89,6 +89,20 @@ python -m pip install --upgrade pip
 pip install -e .
 ```
 
+### Updating / Upgrading
+
+If you already have `sanger-cli` v2.0+ installed, update in place with:
+
+```bash
+sanger-cli update
+```
+
+To upgrade cleanly from older releases (e.g. `v1.0.0`) without conflicts:
+
+```bash
+pip install --upgrade https://github.com/Bertan-Y/Sanger-cli/archive/refs/heads/main.zip
+```
+
 ---
 
 ## Docker (GitHub Packages)
