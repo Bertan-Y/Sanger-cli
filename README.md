@@ -84,6 +84,15 @@ pip install -e .
 
 ---
 
+## Docker (GitHub Packages)
+
+Runs on Linux and macOS (incl. Apple Silicon) via Docker:
+
+```bash
+docker pull ghcr.io/bertan-y/sanger-cli:1.0.0
+docker run --rm -v "$PWD":/data ghcr.io/bertan-y/sanger-cli:1.0.0 --help
+```
+
 ## Quick Start — Interactive Mode
 
 Launch `sanger-cli` without subcommands (or pass a target directory) to open the guided interactive menu:

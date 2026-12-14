@@ -84,6 +84,15 @@ pip install -e .
 
 ---
 
+## Docker (GitHub Packages)
+
+Docker ile Linux ve macOS'ta (Apple Silicon dahil) çalışır:
+
+```bash
+docker pull ghcr.io/bertan-y/sanger-cli:1.0.0
+docker run --rm -v "$PWD":/data ghcr.io/bertan-y/sanger-cli:1.0.0 --help
+```
+
 ## Hızlı Başlangıç — Etkileşimli Mod
 
 Alt komut vermeden çalıştırdığınızda (veya bir çalışma klasörü yolu verdiğinizde) rehberli etkileşimli menü açılır:
