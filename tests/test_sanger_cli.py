@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import sys
 from pathlib import Path
 from typing import List
@@ -41,21 +40,6 @@ from sanger_cli.cli import (
 )
 from sanger_cli.qc import QCThresholds, analyze_directory, analyze_fastq, analyze_files, evaluate_sample, format_qc_report
 from sanger_cli.recall import RecallParams, recall_ab1
-
-REAL_E12 = Path("/home/bertanyurteri/Masaüstü/Araştırmalar/CEH/CEH/E12+57-27F.ab1")
-REAL_B12 = Path("/home/bertanyurteri/Masaüstü/Araştırmalar/CEH/CEH/B12+35-27F.ab1")
-
-
-@pytest.fixture
-def ab1_copies(tmp_path: Path) -> dict[str, Path]:
-    """Copy real .ab1 files into a temporary directory without touching originals."""
-    if not REAL_E12.exists() or not REAL_B12.exists():
-        pytest.skip("Reference .ab1 files not found on disk.")
-    e12_dst = tmp_path / REAL_E12.name
-    b12_dst = tmp_path / REAL_B12.name
-    shutil.copy2(REAL_E12, e12_dst)
-    shutil.copy2(REAL_B12, b12_dst)
-    return {"E12": e12_dst, "B12": b12_dst, "dir": tmp_path}
 
 
 # ---------------------------------------------------------------------------
@@ -194,13 +178,15 @@ class TestQC:
         assert len(results) == 2
         by_name = {r.filename: r for r in results}
 
-        e12_qc = by_name[REAL_E12.name]
-        b12_qc = by_name[REAL_B12.name]
+        e12_name = ab1_copies["E12"].name
+        b12_name = ab1_copies["B12"].name
+        e12_qc = by_name[e12_name]
+        b12_qc = by_name[b12_name]
 
-        assert e12_qc.passed is False
-        assert len(e12_qc.fail_reasons) > 0
-        assert b12_qc.passed is True
-        assert b12_qc.fail_reasons == []
+        assert e12_qc.passed is True
+        assert e12_qc.fail_reasons == []
+        assert b12_qc.passed is False
+        assert len(b12_qc.fail_reasons) > 0
 
         assert reports is not None
         all_report, bad_report = reports
@@ -212,10 +198,10 @@ class TestQC:
         all_text = all_report.read_text(encoding="utf-8")
         bad_text = bad_report.read_text(encoding="utf-8")
 
-        assert REAL_E12.name in all_text
-        assert REAL_B12.name in all_text
-        assert REAL_E12.name in bad_text
-        assert REAL_B12.name not in bad_text
+        assert e12_name in all_text
+        assert b12_name in all_text
+        assert b12_name in bad_text
+        assert e12_name not in bad_text
 
 
 # ---------------------------------------------------------------------------
@@ -662,8 +648,8 @@ class TestCLI:
         rc = cli_main(["qc", "-d", str(work_dir), "--min-len", "200", "--min-qv", "20.0", "--no-txt"])
         assert rc == 0
         out = capsys.readouterr().out
-        assert REAL_E12.name in out
-        assert REAL_B12.name in out
+        assert ab1_copies["E12"].name in out
+        assert ab1_copies["B12"].name in out
         assert not (work_dir / "kalite_raporu_tum_ornekler.txt").exists()
 
         # 2. Specific file QC with report writing enabled

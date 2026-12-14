@@ -448,12 +448,12 @@ def _edit_recall_params(params: RecallParams) -> None:
 
 
 def _menu_qc(work_dir: Path, th: QCThresholds) -> List[SampleQC]:
-    print("\n--- Kalite Analizi (QC) ---")
-    print("  1  Tüm Klasör      — .ab1 ve .fastq/.fq dosyalarını analiz et")
-    print("  2  Çoklu Seçim     — Klasörden seç (1,3,5 | 1-4 | hepsi)")
-    print("  3  Tek Dosya       — Yol gir veya listeden seç")
-    print("  0  Geri")
-    sub = input("Seçim [1]: ").strip() or "1"
+    print(t("menu.qc.title"))
+    print(t("menu.qc.opt1"))
+    print(t("menu.qc.opt2"))
+    print(t("menu.qc.opt3"))
+    print(t("menu.qc.back"))
+    sub = input(t("menu.qc.choice")).strip() or "1"
 
     if sub == "0":
         return []
@@ -463,67 +463,77 @@ def _menu_qc(work_dir: Path, th: QCThresholds) -> List[SampleQC]:
     candidates = _list_qc_candidates(work_dir)
     if sub == "2":
         if not candidates:
-            print("\n[!] Klasörde .ab1 veya .fastq/.fq dosyası bulunamadı.")
+            print(t("menu.qc.no_files"))
             return []
-        print("\n--- Klasördeki Dosyalar ---")
+        print(t("menu.qc.files_title"))
         for i, p in enumerate(candidates, 1):
             print(f"  {i:>2}. {p.name}")
-        sel = input("Seçim ('1,3,5' | '1-4' | 'hepsi'): ").strip()
+        sel = input(t("menu.qc.multi_prompt")).strip()
         try:
             indices = parse_multi_selection(sel, len(candidates))
         except ValueError as exc:
             print(f"[!] {exc}")
             return []
         if not indices:
-            print("[!] Hiçbir dosya seçilmedi.")
+            print(t("menu.qc.none_selected"))
             return []
         selected = [candidates[i] for i in indices]
-        return _run_and_present_qc(selected, work_dir, th, default_txt_name="kalite_secili_ozeti.txt")
+        return _run_and_present_qc(selected, work_dir, th, default_txt_name=t("menu.qc.selected_report_file"))
 
     if sub == "3":
-        raw_path = input("Dosya yolu girin (klasörden seçmek için boş bırakın): ").strip()
+        raw_path = input(t("menu.qc.path_prompt")).strip()
         if raw_path:
             cand = Path(raw_path).expanduser()
             if not cand.is_file():
                 cand = work_dir / raw_path
             if not cand.is_file():
-                print(f"[!] Dosya bulunamadı: {raw_path}")
+                print(t("menu.qc.file_not_found", path=raw_path))
                 return []
             if cand.suffix.lower() not in QC_SUPPORTED_EXTENSIONS:
-                print(f"[!] Desteklenmeyen uzantı: {cand.suffix} (desteklenen: .ab1, .fastq, .fq)")
+                print(t("menu.qc.unsupported_ext", ext=cand.suffix))
                 return []
-            return _run_and_present_qc([cand], work_dir, th, default_txt_name=f"{cand.stem}_qc_ozeti.txt")
+            return _run_and_present_qc(
+                [cand],
+                work_dir,
+                th,
+                default_txt_name=t("menu.qc.single_report_file", stem=cand.stem),
+            )
 
         if not candidates:
-            print("\n[!] Klasörde .ab1 veya .fastq/.fq dosyası bulunamadı.")
+            print(t("menu.qc.no_files"))
             return []
-        print("\n--- Tek Dosya Seçimi ---")
+        print(t("menu.qc.single_title"))
         for i, p in enumerate(candidates, 1):
             print(f"  {i:>2}. {p.name}")
-        sel = input("Dosya numarası: ").strip()
+        sel = input(t("menu.qc.file_num_prompt")).strip()
         try:
             idx = int(sel) - 1
             target = candidates[idx]
         except (ValueError, IndexError):
-            print("[!] Geçersiz dosya numarası.")
+            print(t("menu.qc.invalid_file_num"))
             return []
-        return _run_and_present_qc([target], work_dir, th, default_txt_name=f"{target.stem}_qc_ozeti.txt")
+        return _run_and_present_qc(
+            [target],
+            work_dir,
+            th,
+            default_txt_name=t("menu.qc.single_report_file", stem=target.stem),
+        )
 
-    print("[!] Geçersiz seçim.")
+    print(t("menu.invalid_choice"))
     return []
 
 
 def _menu_recall(work_dir: Path, th: QCThresholds, params: RecallParams) -> None:
     results, _ = analyze_directory(work_dir, thresholds=th, exclude_recalled=True, write_reports=False)
     if not results:
-        print("\n[!] Klasörde orijinal .ab1 dosyası bulunamadı.")
+        print(t("menu.recall.no_ab1"))
         return
 
     _print_qc_table(results)
     bad_indices = [i for i, r in enumerate(results) if not r.passed]
 
-    print("\nSeçim örnekleri: '1,3,5' | '1-4' | 'hepsi' | 'kotuler'")
-    sel_raw = input("Recall uygulanacak örnek(ler): ").strip()
+    print(t("menu.recall.examples"))
+    sel_raw = input(t("menu.recall.prompt")).strip()
     try:
         indices = parse_multi_selection(sel_raw, len(results), bad_indices=bad_indices)
     except ValueError as exc:
@@ -531,28 +541,37 @@ def _menu_recall(work_dir: Path, th: QCThresholds, params: RecallParams) -> None
         return
 
     if not indices:
-        print("[!] Hiçbir örnek seçilmedi.")
+        print(t("menu.recall.none_selected"))
         return
 
     selected_names = ", ".join(results[i].filename for i in indices)
-    print(f"\n[*] Seçilen örnekler ({len(indices)}): {selected_names}")
+    print(t("menu.recall.selected", count=len(indices), names=selected_names))
     _edit_recall_params(params)
 
     summary_lines: List[str] = [
         "=" * 78,
-        "SANGER-CLI BASE RECALL OZETI",
-        f"Klasör: {work_dir}",
-        f"Mod: {params.start_mode} | CurvWeight: {params.curv_weight} | MinAmp: {params.min_amp}",
+        t("menu.recall.report_title"),
+        t("menu.recall.report_folder", work_dir=work_dir),
+        t(
+            "menu.recall.report_params",
+            start_mode=params.start_mode,
+            curv_weight=params.curv_weight,
+            min_amp=params.min_amp,
+        ),
         "=" * 78,
     ]
-    print(f"\n[*] {len(indices)} örnek için Base Recall başlatılıyor (mod: {params.start_mode})...")
+    print(t("menu.recall.starting", count=len(indices), mode=params.start_mode))
     for idx in indices:
         sample = results[idx]
         try:
             res = recall_ab1(sample.path, params=params)
-            line1 = (
-                f"  [+] {sample.filename}: {res.original_len} bp -> {res.recalled_len} bp "
-                f"(+{res.rescued_len} baz, spacing={res.estimated_spacing})"
+            line1 = t(
+                "menu.recall.result_line",
+                filename=sample.filename,
+                orig_len=res.original_len,
+                rec_len=res.recalled_len,
+                rescued_len=res.rescued_len,
+                spacing=res.estimated_spacing,
             )
             line2 = (
                 f"      -> base_recall/{res.recalled_ab1.name}, "
@@ -567,39 +586,39 @@ def _menu_recall(work_dir: Path, th: QCThresholds, params: RecallParams) -> None
                 print(line3)
                 summary_lines.append(line3)
         except Exception as exc:
-            err_line = f"  [!] {sample.filename} hata: {exc}"
+            err_line = t("menu.recall.err_line", filename=sample.filename, err=exc)
             print(err_line)
             summary_lines.append(err_line)
 
     summary_lines.append("=" * 78)
-    prompt_save_txt("\n".join(summary_lines) + "\n", work_dir, "base_recall_ozeti.txt")
+    prompt_save_txt("\n".join(summary_lines) + "\n", work_dir, t("menu.recall.report_file"))
 
 
 def _menu_convert(work_dir: Path) -> None:
-    print("\n--- Format Dönüşümü ---")
-    print(f"Çıktı klasörleri: {work_dir / 'fasta'} | {work_dir / 'fastq'}")
-    print("  1  .ab1   -> fasta/   (isteğe bağlı kalite kırpma)")
-    print("  2  .ab1   -> fastq/   (gerçek PCON Phred+33)")
-    print("  3  .fasta -> fastq/   (sabit Phred+33)")
-    print("  0  Geri")
-    choice = input("Seçim: ").strip()
+    print(t("menu.convert.title"))
+    print(t("menu.convert.out_dirs", fasta_dir=work_dir / "fasta", fastq_dir=work_dir / "fastq"))
+    print(t("menu.convert.opt1"))
+    print(t("menu.convert.opt2"))
+    print(t("menu.convert.opt3"))
+    print(t("menu.convert.back"))
+    choice = input(t("menu.convert.choice")).strip()
     if choice == "0" or not choice:
         return
 
     summary_lines: List[str] = [
         "=" * 78,
-        "SANGER-CLI FORMAT DONUSUM OZETI",
-        f"Klasör: {work_dir}",
+        t("menu.convert.report_title"),
+        t("menu.convert.report_folder", work_dir=work_dir),
     ]
 
     if choice in ("1", "2"):
         ab1_files = sorted(p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ab1")
         if not ab1_files:
-            print("[!] Klasörde .ab1 dosyası yok.")
+            print(t("menu.convert.no_ab1"))
             return
         for i, p in enumerate(ab1_files, 1):
             print(f"  {i:>2}. {p.name}")
-        sel = input("Seçim ('hepsi' veya numara/aralık ör: 1,2): ").strip()
+        sel = input(t("menu.convert.ab1_prompt")).strip()
         try:
             indices = parse_multi_selection(sel, len(ab1_files))
         except ValueError as exc:
@@ -609,9 +628,9 @@ def _menu_convert(work_dir: Path) -> None:
             return
 
         if choice == "1":
-            mq_raw = input("Minimum kalite kırpma eşiği (min_q, 0 = kırpma yok) [0]: ").strip()
+            mq_raw = input(t("menu.convert.min_q_prompt")).strip()
             min_q = int(mq_raw) if mq_raw else 0
-            summary_lines.append(f"Dönüşüm: .ab1 -> fasta/ (min_q={min_q})")
+            summary_lines.append(t("menu.convert.summary_ab1_fasta", min_q=min_q))
             summary_lines.append("-" * 78)
             for idx in indices:
                 src = ab1_files[idx]
@@ -620,7 +639,7 @@ def _menu_convert(work_dir: Path) -> None:
                 print(line)
                 summary_lines.append(line)
         else:
-            summary_lines.append("Dönüşüm: .ab1 -> fastq/ (gerçek PCON Phred+33)")
+            summary_lines.append(t("menu.convert.summary_ab1_fastq"))
             summary_lines.append("-" * 78)
             for idx in indices:
                 src = ab1_files[idx]
@@ -640,12 +659,12 @@ def _menu_convert(work_dir: Path) -> None:
                 if p.is_file() and p.suffix.lower() in FASTA_EXTENSIONS
             )
         if not fa_files:
-            print("[!] Klasörde (veya fasta/ alt klasöründe) .fasta/.fas/.fa/.fna dosyası yok.")
+            print(t("menu.convert.no_fasta"))
             return
         for i, p in enumerate(fa_files, 1):
             rel = p.relative_to(work_dir)
             print(f"  {i:>2}. {rel}")
-        sel = input("Seçim ('hepsi' veya numara/aralık): ").strip()
+        sel = input(t("menu.convert.fasta_prompt")).strip()
         try:
             indices = parse_multi_selection(sel, len(fa_files))
         except ValueError as exc:
@@ -653,9 +672,9 @@ def _menu_convert(work_dir: Path) -> None:
             return
         if not indices:
             return
-        dq_raw = input("Varsayılan Phred kalite skoru (default_q) [40]: ").strip()
+        dq_raw = input(t("menu.convert.default_q_prompt")).strip()
         default_q = int(dq_raw) if dq_raw else 40
-        summary_lines.append(f"Dönüşüm: .fasta -> fastq/ (default_q={default_q})")
+        summary_lines.append(t("menu.convert.summary_fasta_fastq", default_q=default_q))
         summary_lines.append("-" * 78)
         for idx in indices:
             src = fa_files[idx]
@@ -664,11 +683,11 @@ def _menu_convert(work_dir: Path) -> None:
             print(line)
             summary_lines.append(line)
     else:
-        print("[!] Geçersiz seçim.")
+        print(t("menu.invalid_choice"))
         return
 
     summary_lines.append("=" * 78)
-    prompt_save_txt("\n".join(summary_lines) + "\n", work_dir, "format_donusum_ozeti.txt")
+    prompt_save_txt("\n".join(summary_lines) + "\n", work_dir, t("menu.convert.report_file"))
 
 
 _BLAST_FASTA_EXTS = FASTA_EXTENSIONS
@@ -1457,11 +1476,36 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         metavar="FILE",
         help="Analiz edilecek .ab1 / .fastq / .fq dosyaları (boş ise klasördeki tümü)",
     )
+    default_th = QCThresholds()
     p_qc.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
-    p_qc.add_argument("--min-len", type=int, default=200, metavar="N", help="Minimum dizi uzunluğu bp (varsayılan: 200)")
-    p_qc.add_argument("--min-qv", type=float, default=20.0, metavar="F", help="Minimum ortalama QV (varsayılan: 20.0)")
-    p_qc.add_argument("--min-q20", type=float, default=50.0, metavar="F", help="Minimum Q20 yüzdesi (varsayılan: 50.0)")
-    p_qc.add_argument("--min-crl", type=int, default=150, metavar="N", help="Minimum CRL20 uzunluğu bp (varsayılan: 150)")
+    p_qc.add_argument(
+        "--min-len",
+        type=int,
+        default=default_th.min_len,
+        metavar="N",
+        help=f"Minimum dizi uzunluğu bp (varsayılan: {default_th.min_len})",
+    )
+    p_qc.add_argument(
+        "--min-qv",
+        type=float,
+        default=default_th.min_mean_qv,
+        metavar="F",
+        help=f"Minimum ortalama QV (varsayılan: {default_th.min_mean_qv})",
+    )
+    p_qc.add_argument(
+        "--min-q20",
+        type=float,
+        default=default_th.min_q20_pct,
+        metavar="F",
+        help=f"Minimum Q20 yüzdesi (varsayılan: {default_th.min_q20_pct})",
+    )
+    p_qc.add_argument(
+        "--min-crl",
+        type=int,
+        default=default_th.min_crl20,
+        metavar="N",
+        help=f"Minimum CRL20 uzunluğu bp (varsayılan: {default_th.min_crl20})",
+    )
     p_qc.add_argument("--no-txt", action="store_true", help="Standart .txt QC raporlarını diske yazma")
 
     # --- recall ---
