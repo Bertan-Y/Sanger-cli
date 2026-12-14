@@ -1,0 +1,201 @@
+<div align="center">
+
+# sanger-cli
+
+**Sanger dizileme (`.ab1`) ve FASTQ kalite kontrolü, kromatogram tabanlı base re-calling, toplu format dönüşümü ve çoklu veritabanlı paralel BLAST Excel raporlama komut satırı aracı.**
+
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/lisans-MIT-green.svg)](LICENSE)
+[![Languages: EN / TR](https://img.shields.io/badge/diller-EN%20%7C%20TR-blue.svg)](README.md)
+[![Tests: 76 passing](https://img.shields.io/badge/testler-76%20ge%C3%A7ti-brightgreen.svg)](#test-ve-geli%C5%9Ftirme)
+
+[English (README.md)](README.md) | **Türkçe**
+
+</div>
+
+---
+
+## Temel Özellikler
+
+- **Sanger (`.ab1`) ve FASTQ Kalite Kontrolü (`qc`)**: Dizi uzunluğu, Mean QV, Median QV, Q20%, Q30%, CRL20 (Q≥20 kesintisiz okuma uzunluğu), Clean Peak % ve belirsiz (`N`) baz sayılarını hesaplar; özelleştirilebilir eşiklerle IYI/KOTU (PASS/FAIL) `.txt` raporları üretir.
+- **Kromatogram Tabanlı Base Re-calling (`recall`)**: Düşük kaliteli kromatogramları kurtarmak için `DATA 9–12` izleri üzerinde faz takibi ve ikinci türev eğrilik skorlaması uygular; güncellenmiş `.ab1`, `.fasta`, `.fastq` ve özet dosyalarını `base_recall/` klasörüne yazar.
+- **Toplu Format Dönüşümü (`convert`)**: Tekli dosyalar veya tüm klasör için `.ab1` → `.fasta` (isteğe bağlı `--min-q` kalite kırpma ile), `.ab1` → `.fastq` ve `.fasta`/`.fas`/`.fa`/`.fna` → `.fastq` (ayarlanabilir `--default-q` Phred skoru ile) dönüşümü yapar.
+- **Çoklu Veritabanlı Paralel BLAST → Stilli Excel (`.xlsx`) Raporları (`blast`)**: **8 yerleşik sağlayıcı** (NCBI BLAST, BOLD Systems, EMBL-EBI ENA, DDBJ, UNITE, SILVA, GTDB, EzBioCloud) ve **kullanıcı tanımlı özel BLAST veritabanları** (yerel FASTA/BLAST DB veya uzak REST API) ile çalışır. `ThreadPoolExecutor` (`--workers`) ile CPU ölçekli paralel sorgulama yapar; `Özet` sayfası ve örnek başına Top-N eşleşme sayfaları içeren renkli Excel raporları oluşturur.
+- **Etkileşimli Klasör Gezgini ve Ayarlar**: Ana menüden çıkmadan klasörler arasında gezinin (`ls`/`dir`, `..`, `cd <yol>`, alt klasöre giriş `d1`/`d2`, `mkdir`, gizli dosyaları göster/gizle) ve dil, özel BLAST veritabanı ve BLAST e-posta ayarlarını yönetin.
+- **Tam Çift Dilli Deneyim (`tr` / `en`)**: Hem CLI arayüzü hem de üretilen tüm çıktı dosyaları (`.txt` QC raporları ve `.xlsx` Excel sayfaları) Türkçe ve İngilizce olarak desteklenir.
+
+---
+
+## Kurulum
+
+### Linux / macOS (`pip` ile)
+
+```bash
+git clone https://github.com/bertanyurteri/sanger-cli.git
+cd sanger-cli
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -e .
+```
+
+Kurulumu doğrulayın:
+
+```bash
+sanger-cli --version
+sanger-cli --help
+```
+
+> Kurulum hem `sanger-cli` hem de `sangercli` komutlarını kullanılabilir hale getirir.
+
+### macOS Tek Komutla Kurulum (`install_mac.sh`)
+
+macOS (Apple Silicon M1/M2/M3/M4 ve Intel) ortamında `install_mac.sh`, Homebrew/Python PEP 668 (`externally-managed-environment`) hatasına takılmadan `$HOME/.local/share/sanger-cli-venv` altında izole bir sanal ortam oluşturur ve `sanger-cli` ile `sangercli` komutlarını `$HOME/.local/bin` dizinine bağlar:
+
+```bash
+chmod +x install_mac.sh
+./install_mac.sh
+source ~/.zshrc
+```
+
+---
+
+## Hızlı Başlangıç — Etkileşimli Mod
+
+Alt komut vermeden çalıştırdığınızda (veya bir çalışma klasörü yolu verdiğinizde) rehberli etkileşimli menü açılır:
+
+```bash
+sanger-cli
+# veya doğrudan bir veri klasöründe açmak için:
+sanger-cli /veri/ornekler
+```
+
+```text
+  1  Kalite Kontrol (QC)   — .ab1 / .fastq (klasör, çoklu, tek dosya)
+  H  Hızlı QC              — Tek tuşla tüm klasörü analiz et
+  2  Base Recall           — Çoklu seçim + etkileşimli parametre (base_recall/)
+  3  Format Dönüştür       — .ab1 -> fasta/ | fastq/, .fasta -> fastq/
+  4  BLAST                 — Top 10 tür + okuma kalitesi (.xlsx)
+  5  QC ve Klasör Ayarları — QC eşikleri ve çalışma klasörü
+  6  Ayarlar               — Dil ve özel BLAST veritabanları
+  7  Klasör Gezgini (İçerik Listele / Klasör Değiştir)
+  ?  Yardım                — Komut satırı ve kullanım özeti
+  0  Çıkış
+  Kısayollar: ls/dir (listele) | .. (üst klasör) | cd <yol> (klasör değiştir)
+```
+
+---
+
+## CLI Alt Komutları ve Örnekler
+
+Tüm alt komutlarda `--lang {tr,en}` bayrağı ile arayüz ve çıktı dili tek seferlik olarak belirlenebilir.
+
+### 1. Kalite Kontrol (`qc`)
+
+```bash
+# Bir klasördeki tüm .ab1 ve .fastq/.fq dosyalarını varsayılan eşiklerle analiz et
+sanger-cli --lang tr qc -d ./ornekler
+
+# Özel kalite eşikleri (Min Uzunluk, Mean QV, Q20%, CRL20)
+sanger-cli qc -d ./ornekler --min-len 300 --min-qv 25 --min-q20 60 --min-crl 200
+
+# Belirli dosyaları .txt raporu yazmadan yalnızca ekranda incele
+sanger-cli qc ornek1.ab1 ornek2.fastq --no-txt
+```
+
+### 2. Base Re-calling (`recall`)
+
+```bash
+# Son çağrılan bazdan sonraki düşük kaliteli bölgeyi kurtar (varsayılan mod)
+sanger-cli recall ornek_E12.ab1
+
+# Tüm iz üzerinde eğrilik ağırlığı ve özel çıktı klasörü ile yeniden çağırma
+sanger-cli recall ornek_E12.ab1 ornek_B12.ab1 \
+  --mode full_trace --curv-weight 2.0 --spacing 11.5 --min-amp 25 -o ./cikti_recall
+```
+
+### 3. Format Dönüşümü (`convert`)
+
+```bash
+# .ab1 -> .fasta (Q>=20 kırpma ile)
+sanger-cli convert ab12fasta -d ./ornekler --min-q 20
+
+# Belirli .ab1 dosyalarını .fastq formatına dönüştür
+sanger-cli convert ab12fastq ornek1.ab1 ornek2.ab1
+
+# .fasta/.fas/.fa/.fna -> .fastq (sabit Phred skoru, varsayılan: 40)
+sanger-cli convert fasta2fastq -d ./ornekler --default-q 35
+```
+
+### 4. Çoklu Veritabanlı Paralel BLAST (`blast`)
+
+```bash
+# NCBI BLAST (Fungal ITS RefSeq) — 4 paralel işçi ile
+sanger-cli --lang tr blast -d ./ornekler \
+  --provider ncbi --db its_refseq_fungi --workers 4 --hits 10 -o its_sonuclari.xlsx
+
+# BOLD Systems DNA Barkodlama (Hayvan COI)
+sanger-cli blast -d ./ornekler --provider bold --db COX1 -o bold_coi.xlsx
+
+# Yerel UNITE ITS FASTA veya BLAST DB ile sorgulama
+sanger-cli blast -d ./ornekler --provider unite --db-path /veri/unite_its.fasta -o unite.xlsx
+
+# EzBioCloud 16S rRNA (API anahtarı veya yerel FASTA ile)
+sanger-cli blast -d ./ornekler --provider ezbiocloud --api-key "$EZBIOCLOUD_API_KEY" -o ezbio.xlsx
+```
+
+---
+
+## Desteklenen BLAST Veritabanları
+
+| Sağlayıcı ID | Sağlayıcı Adı | Biyolojik Kapsam | Mod / Notlar |
+| :--- | :--- | :--- | :--- |
+| `ncbi` | **NCBI BLAST** | Genel Nükleotid, ITS, 16S rRNA | Uzak (`nt`, `core_nt`, `its_refseq_fungi`, `16S_ribosomal_rna`; `--entrez` destekli) |
+| `bold` | **BOLD Systems** | Hayvan COI, Bitki `rbcL`/`matK`, Mantar ITS | Uzak (`COX1`, `COX1_SPECIES`, `COX1_SPECIES_PUBLIC`, `ITS`, `RBCL`, `MATK`) |
+| `ebi` | **EMBL-EBI (ENA) BLAST** | Genel Nükleotid – INSDC | Uzak (`em_all`, `em_pro`, `em_fun`, `em_pln`, `em_ncr_std`) |
+| `ddbj` | **DDBJ BLAST** | Genel Nükleotid – INSDC Asya Yansısı | Uzak (`ddbjall`, `16S`) |
+| `unite` | **UNITE** | Mantarlar – ITS | Yerel (`--db-path` FASTA veya `blastn` DB; `blastn` varsa kullanır, yoksa Python eşleştirici) |
+| `silva` | **SILVA** | Bakteri / Arke / Ökaryot – 16S/18S/28S rRNA | Yerel (`--db-path` FASTA veya `blastn` DB) |
+| `gtdb` | **GTDB** | Bakteri ve Arke – SSU rRNA | Yerel (`--db-path` FASTA veya `blastn` DB) |
+| `ezbiocloud` | **EzBioCloud** | Bakteri ve Arke – 16S rRNA | Uzak REST API (`--api-key` / `EZBIOCLOUD_API_KEY`) veya Yerel FASTA (`--db-path`) |
+| *Özel* | **Kullanıcı Tanımlı DB** | Herhangi bir özel referans seti | `Ayarlar → Yeni BLAST Veritabanı Ekle` menüsünden eklenir (yerel FASTA/BLAST DB veya uzak REST URL) |
+
+---
+
+## Yapılandırma ve Ortam Değişkenleri
+
+Kalıcı kullanıcı ayarları (dil seçimi, özel BLAST veritabanları, kayıtlı yerel DB yolları, API anahtarları ve BLAST iletişim e-posta adresi) aşağıdaki dosyada saklanır:
+
+```text
+~/.config/sanger-cli/config.json
+```
+
+*(Tanımlıysa `XDG_CONFIG_HOME` dizinine uyar.)*
+
+| Ortam Değişkeni | Açıklama |
+| :--- | :--- |
+| `SANGER_CLI_LANG` | Arayüz ve çıktı dilini belirler (`tr` veya `en`). |
+| `SANGER_CLI_EMAIL` | Uzak BLAST servislerine (EMBL-EBI / NCBI vb.) gönderilen iletişim e-posta adresi. |
+| `EZBIOCLOUD_API_KEY` | EzBioCloud 16S rRNA tanımlama sorguları için API anahtarı. |
+| `SANGER_CLI_CONFIG_DIR` | `config.json` dosyası için özel dizin (CI veya izole çalıştırmalar için). |
+| `SANGER_CLI_DB_<PROVIDER>` | İlgili sağlayıcı için yerel FASTA veya BLAST DB yolu (ör: `SANGER_CLI_DB_UNITE`, `SANGER_CLI_DB_SILVA`). |
+
+---
+
+## Test ve Geliştirme
+
+Paketi geliştirme modunda kurup test paketini `pytest` ile çalıştırabilirsiniz:
+
+```bash
+pip install -e .
+pip install pytest
+python3 -m pytest -v
+```
+
+Katkılarınız memnuniyetle karşılanır! Pull request açmadan önce [CONTRIBUTING.md](CONTRIBUTING.md) rehberine göz atabilirsiniz.
+
+---
+
+## Lisans
+
+[MIT Lisansı](LICENSE) ile yayımlanmıştır.

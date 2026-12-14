@@ -1,84 +1,201 @@
+<div align="center">
+
 # sanger-cli
 
-Sanger dizileme (`.ab1`) dosyaları için kalite kontrol (QC), otomatik base recall, format dönüşümü (`.ab1` -> FASTA / FASTQ) ve NCBI BLAST Excel raporlama aracı.
+**Command-line toolkit for Sanger sequencing (`.ab1`) & FASTQ quality control, chromatogram base re-calling, batch format conversion, and multi-database parallel BLAST Excel reporting.**
 
-macOS (Apple Silicon M1/M2/M3/M4 ve Intel) ile Linux ortamlarında sorunsuz çalışacak şekilde paketlenmiştir.
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Languages: EN / TR](https://img.shields.io/badge/languages-EN%20%7C%20TR-blue.svg)](README.tr.md)
+[![Tests: 76 passing](https://img.shields.io/badge/tests-76%20passing-brightgreen.svg)](#testing--development)
 
----
+**English** | [Türkçe (README.tr.md)](README.tr.md)
 
-## macOS Kurulumu (Önerilen - Tek Komut)
-
-1. `sanger-cli-macos.zip` dosyasını çift tıklayarak açın (veya Terminalde `unzip sanger-cli-macos.zip` çalıştırın).
-2. **Terminal** uygulamasını açın ve klasöre girin:
-   ```bash
-   cd ~/Downloads/sanger-cli
-   ```
-   *(Arşivi Masaüstü'nde açtıysanız `cd ~/Desktop/sanger-cli` yazın.)*
-3. Kurulum betiğini çalıştırın:
-   ```bash
-   chmod +x install_mac.sh
-   ./install_mac.sh
-   ```
-4. Eğer kurulum sonunda PATH güncellendiyse, mevcut terminal penceresinde hemen etkinleştirmek için:
-   ```bash
-   source ~/.zshrc
-   ```
-
-> **Not:** `install_mac.sh`, macOS'taki Homebrew/Python PEP 668 (`externally-managed-environment`) hatasına takılmadan `$HOME/.local/share/sanger-cli-venv` altında izole bir sanal ortam oluşturur ve `sanger-cli` ile `sangercli` komutlarını `$HOME/.local/bin` dizinine bağlar.
-
-### Python 3 Kurulu Değilse (macOS)
-- Homebrew ile: `brew install python`
-- Veya resmi kurucu ile: https://www.python.org/downloads/macos/
+</div>
 
 ---
 
-## Manuel Kurulum (Alternatif)
+## Key Features
 
-Sanal ortamı kendiniz oluşturmak isterseniz:
+- **Sanger (`.ab1`) & FASTQ Quality Control (`qc`)**: Computes read length, Mean QV, Median QV, Q20%, Q30%, CRL20 (Contiguous Read Length at Q≥20), Clean Peak %, and ambiguous (`N`) base counts with customizable pass/fail thresholds and formatted `.txt` reports.
+- **Trace-Based Base Re-calling (`recall`)**: Applies phase-tracking and second-derivative curvature scoring directly on `DATA 9–12` chromatogram traces to rescue low-quality reads, outputting updated `.ab1`, `.fasta`, `.fastq`, and summary files into `base_recall/`.
+- **Batch Format Conversion (`convert`)**: Converts `.ab1` → `.fasta` (with optional `--min-q` quality trimming), `.ab1` → `.fastq`, and `.fasta`/`.fas`/`.fa`/`.fna` → `.fastq` (with configurable `--default-q` Phred score) for single files or entire directories.
+- **Multi-Database Parallel BLAST → Styled Excel (`.xlsx`) Reports (`blast`)**: Queries **8 built-in providers** (NCBI BLAST, BOLD Systems, EMBL-EBI ENA, DDBJ, UNITE, SILVA, GTDB, EzBioCloud) plus **user-defined custom BLAST databases** (local FASTA/BLAST DB or remote REST API). Uses CPU-scaled parallel querying via `ThreadPoolExecutor` (`--workers`) and generates color-coded Excel workbooks with a `Summary` sheet and per-sample Top-N hit sheets.
+- **Interactive Folder Explorer & Settings**: Navigate directories right from the interactive menu (`ls`/`dir`, `..`, `cd <path>`, subfolder entry `d1`/`d2`, `mkdir`, hidden files toggle) and manage language, custom BLAST databases, and BLAST contact email without leaving the CLI.
+- **Full Bilingual Experience (`en` / `tr`)**: Both the interactive/CLI interface and all generated outputs (QC `.txt` reports and BLAST `.xlsx` sheets) are localized in English and Turkish.
+
+---
+
+## Installation
+
+### Linux / macOS (Editable / Standard `pip`)
 
 ```bash
+git clone https://github.com/bertanyurteri/sanger-cli.git
 cd sanger-cli
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install .
+pip install -e .
 ```
 
-Kurulumu doğrulamak için:
+Verify installation:
+
 ```bash
+sanger-cli --version
 sanger-cli --help
+```
+
+> Both `sanger-cli` and `sangercli` commands are installed as entry points.
+
+### macOS One-Command Installer (`install_mac.sh`)
+
+For macOS (Apple Silicon M1/M2/M3/M4 and Intel), `install_mac.sh` creates an isolated virtual environment at `$HOME/.local/share/sanger-cli-venv` (avoiding Homebrew/Python PEP 668 `externally-managed-environment` issues) and symlinks `sanger-cli` and `sangercli` into `$HOME/.local/bin`:
+
+```bash
+chmod +x install_mac.sh
+./install_mac.sh
+source ~/.zshrc
 ```
 
 ---
 
-## Hızlı Kullanım Rehberi
+## Quick Start — Interactive Mode
 
-### Etkileşimli Mod (Menü)
-Hiçbir argüman vermeden çalıştırdığınızda adım adım rehberli etkileşimli menü açılır:
+Launch `sanger-cli` without subcommands (or pass a target directory) to open the guided interactive menu:
+
 ```bash
 sanger-cli
+# or start directly in a data folder:
+sanger-cli /path/to/samples
 ```
 
-### Alt Komutlar (CLI)
-| Komut | Açıklama |
-| --- | --- |
-| `sanger-cli --help` | Genel yardım ve tüm alt komutları listeler |
-| `sanger-cli qc --help` | Kalite kontrol (Q20/Q30, trim, raporlama) parametreleri |
-| `sanger-cli recall --help` | `.ab1` kromatogramlarından yeniden baz çağırma (recall) parametreleri |
-| `sanger-cli convert --help` | `.ab1` / FASTA / FASTQ toplu format dönüşüm seçenekleri |
-| `sanger-cli blast --help` | NCBI BLAST sorgulama ve Excel (`.xlsx`) çıktı seçenekleri |
+```text
+  1  Quality Control (QC)  — .ab1 / .fastq (folder, multi, single file)
+  H  Quick QC              — Analyze entire folder with one key
+  2  Base Recall           — Multi-select + interactive parameters (base_recall/)
+  3  Convert Format        — .ab1 -> fasta/ | fastq/, .fasta -> fastq/
+  4  BLAST                 — Top 10 species + read quality (.xlsx)
+  5  QC & Folder Settings  — QC thresholds and working directory
+  6  Settings              — Language and custom BLAST databases
+  7  Folder Explorer (List Contents / Change Directory)
+  ?  Help                  — Command-line and usage summary
+  0  Exit
+  Shortcuts : ls/dir (list) | .. (parent) | cd <path> (change directory)
+```
 
-### Kısa Örnekler
+---
+
+## CLI Subcommands & Examples
+
+All subcommands also accept the global `--lang {tr,en}` flag to override the interface and report language per invocation.
+
+### 1. Quality Control (`qc`)
+
 ```bash
-# Bir klasördeki tüm .ab1 ve .fastq dosyalarına kalite kontrol uygula
-sanger-cli qc -d ./ornekler --min-qv 25
+# Analyze all .ab1 and .fastq/.fq files in a directory with default thresholds
+sanger-cli --lang en qc -d ./samples
 
-# Düşük kaliteli bazları yeniden çağır (recall)
-sanger-cli recall bozuk.ab1 --mode full_trace
+# Custom thresholds (Min Length, Mean QV, Q20%, CRL20)
+sanger-cli qc -d ./samples --min-len 300 --min-qv 25 --min-q20 60 --min-crl 200
 
-# .ab1 dosyalarını FASTA formatına dönüştür
-sanger-cli convert ab12fasta -d ./ornekler --min-q 20
-
-# Dizileri NCBI BLAST ile sorgula ve Excel raporu üret
-sanger-cli blast -d ./ornekler --db its_refseq_fungi --hits 10 -o sonuc.xlsx
+# Analyze specific files without writing .txt report files to disk
+sanger-cli qc sample1.ab1 sample2.fastq --no-txt
 ```
+
+### 2. Base Re-calling (`recall`)
+
+```bash
+# Rescue low-quality region after the last called base (default mode)
+sanger-cli recall sample_E12.ab1
+
+# Full-trace re-calling with tuned curvature weight and custom output folder
+sanger-cli recall sample_E12.ab1 sample_B12.ab1 \
+  --mode full_trace --curv-weight 2.0 --spacing 11.5 --min-amp 25 -o ./recalled
+```
+
+### 3. Format Conversion (`convert`)
+
+```bash
+# .ab1 -> .fasta with Q>=20 quality trimming
+sanger-cli convert ab12fasta -d ./samples --min-q 20
+
+# .ab1 -> .fastq for specific files
+sanger-cli convert ab12fastq sample1.ab1 sample2.ab1
+
+# .fasta/.fas/.fa/.fna -> .fastq with fixed Phred score (default: 40)
+sanger-cli convert fasta2fastq -d ./samples --default-q 35
+```
+
+### 4. Multi-Database Parallel BLAST (`blast`)
+
+```bash
+# NCBI BLAST (Fungal ITS RefSeq) with 4 parallel workers
+sanger-cli --lang en blast -d ./samples \
+  --provider ncbi --db its_refseq_fungi --workers 4 --hits 10 -o its_results.xlsx
+
+# BOLD Systems DNA Barcoding (Animal COI)
+sanger-cli blast -d ./samples --provider bold --db COX1 -o bold_coi.xlsx
+
+# Local UNITE ITS FASTA or BLAST DB
+sanger-cli blast -d ./samples --provider unite --db-path /data/unite_its.fasta -o unite.xlsx
+
+# EzBioCloud 16S rRNA (via API key or local FASTA)
+sanger-cli blast -d ./samples --provider ezbiocloud --api-key "$EZBIOCLOUD_API_KEY" -o ezbio.xlsx
+```
+
+---
+
+## Supported BLAST Databases
+
+| Provider ID | Provider Name | Biological Domain | Mode / Notes |
+| :--- | :--- | :--- | :--- |
+| `ncbi` | **NCBI BLAST** | General Nucleotide, ITS, 16S rRNA | Remote (`nt`, `core_nt`, `its_refseq_fungi`, `16S_ribosomal_rna`; supports `--entrez`) |
+| `bold` | **BOLD Systems** | Animal COI, Plant `rbcL`/`matK`, Fungal ITS | Remote (`COX1`, `COX1_SPECIES`, `COX1_SPECIES_PUBLIC`, `ITS`, `RBCL`, `MATK`) |
+| `ebi` | **EMBL-EBI (ENA) BLAST** | General Nucleotide – INSDC | Remote (`em_all`, `em_pro`, `em_fun`, `em_pln`, `em_ncr_std`) |
+| `ddbj` | **DDBJ BLAST** | General Nucleotide – INSDC Asia Mirror | Remote (`ddbjall`, `16S`) |
+| `unite` | **UNITE** | Fungi – ITS | Local (`--db-path` FASTA or `blastn` DB; auto-uses `blastn` if installed, else Python matcher) |
+| `silva` | **SILVA** | Bacteria / Archaea / Eukarya – 16S/18S/28S rRNA | Local (`--db-path` FASTA or `blastn` DB) |
+| `gtdb` | **GTDB** | Bacteria & Archaea – SSU rRNA | Local (`--db-path` FASTA or `blastn` DB) |
+| `ezbiocloud` | **EzBioCloud** | Bacteria & Archaea – 16S rRNA | Remote REST API (`--api-key` / `EZBIOCLOUD_API_KEY`) or Local FASTA (`--db-path`) |
+| *Custom* | **User-Defined DBs** | Any custom reference set | Added via `Settings → Add New BLAST Database` (local FASTA/BLAST DB or remote REST URL) |
+
+---
+
+## Configuration & Environment Variables
+
+Persistent user settings (language, custom BLAST databases, saved local DB paths, API keys, and BLAST contact email) are stored in:
+
+```text
+~/.config/sanger-cli/config.json
+```
+
+*(Respects `XDG_CONFIG_HOME` when set.)*
+
+| Environment Variable | Purpose |
+| :--- | :--- |
+| `SANGER_CLI_LANG` | Override UI and output language (`tr` or `en`). |
+| `SANGER_CLI_EMAIL` | Contact email sent to remote BLAST services (e.g., EMBL-EBI / NCBI). |
+| `EZBIOCLOUD_API_KEY` | API key for EzBioCloud 16S rRNA identification queries. |
+| `SANGER_CLI_CONFIG_DIR` | Custom directory for storing `config.json` (useful in CI or isolated runs). |
+| `SANGER_CLI_DB_<PROVIDER>` | Local FASTA or BLAST DB path for a specific provider (e.g., `SANGER_CLI_DB_UNITE`, `SANGER_CLI_DB_SILVA`). |
+
+---
+
+## Testing & Development
+
+Install in editable mode and run the test suite with `pytest`:
+
+```bash
+pip install -e .
+pip install pytest
+python3 -m pytest -v
+```
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
