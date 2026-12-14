@@ -26,10 +26,11 @@ from .blast_excel import (
 )
 from .i18n import load_config, save_config, t
 
-BOLD_API_URL = "https://www.boldsystems.org/index.php/API_Public/sequence"
+BOLD_API_URL = "https://v4.boldsystems.org/index.php/API_Public/sequence"
 EBI_BLAST_BASE_URL = "https://www.ebi.ac.uk/Tools/services/rest/ncbiblast"
 DDBJ_BLAST_URL = "https://blast.ddbj.nig.ac.jp/api/blast"
 EZBIOCLOUD_API_URL = "https://api.ezbiocloud.net/v1/identify"
+DEFAULT_BLAST_EMAIL = "sanger-cli@example.org"
 
 LOCAL_PROVIDERS = frozenset({"unite", "silva", "gtdb"})
 REMOTE_PROVIDERS = frozenset({"ncbi", "bold", "ebi", "ddbj", "ezbiocloud"})
@@ -75,8 +76,8 @@ PROVIDERS: Tuple[ProviderSpec, ...] = (
     ),
     ProviderSpec(
         key="ebi",
-        default_db="ena_sequence",
-        sub_dbs=("ena_sequence", "ena_rRNA", "em_rel_std"),
+        default_db="em_all",
+        sub_dbs=("em_all", "em_pro", "em_fun", "em_pln", "em_ncr_std"),
         is_local=False,
         name_key="blast.prov.ebi.name",
         desc_key="blast.prov.ebi.desc",
@@ -279,6 +280,8 @@ def compute_workers(
     spec = get_provider_spec(provider)
     if provider in LOCAL_PROVIDERS or (spec is not None and spec.is_local):
         return min(num_samples, max(1, cpu))
+    if provider == "ebi":
+        return min(num_samples, 2)
     return min(num_samples, max(2, min(8, cpu)))
 
 
@@ -334,6 +337,38 @@ def save_api_key(provider: str, api_key: str) -> Path:
     keys[provider] = api_key.strip()
     cfg["api_keys"] = keys
     return save_config(cfg)
+
+
+def get_saved_email() -> str:
+    """Return configured BLAST contact email or DEFAULT_BLAST_EMAIL."""
+    env_val = os.environ.get("SANGER_CLI_EMAIL", "").strip()
+    if env_val:
+        return env_val
+    cfg = load_config()
+    val = str(cfg.get("blast_email", "")).strip()
+    return val or DEFAULT_BLAST_EMAIL
+
+
+def has_custom_email() -> bool:
+    """Return True if a custom BLAST email is set via env var or config.json."""
+    if os.environ.get("SANGER_CLI_EMAIL", "").strip():
+        return True
+    return bool(str(load_config().get("blast_email", "")).strip())
+
+
+def save_email(email: str) -> str:
+    """Persist custom BLAST email or reset to DEFAULT_BLAST_EMAIL on empty/'auto'."""
+    cleaned = (email or "").strip()
+    cfg = load_config()
+    if not cleaned or cleaned.lower() in ("auto", "otomatik"):
+        cfg.pop("blast_email", None)
+        save_config(cfg)
+        return DEFAULT_BLAST_EMAIL
+    if "@" not in cleaned or "." not in cleaned:
+        raise ValueError("Geçersiz e-posta adresi formatı.")
+    cfg["blast_email"] = cleaned
+    save_config(cfg)
+    return cleaned
 
 
 def _clean_sequence(sequence: str) -> str:
@@ -661,6 +696,17 @@ def query_bold(
     if not body:
         return []
 
+    lower_body = body.lower()
+    if (
+        "bold public offline" in lower_body
+        or lower_body.startswith("<!doctype html")
+        or lower_body.startswith("<html")
+        or "<html" in lower_body[:200]
+    ):
+        raise RuntimeError(
+            "BOLD Systems Public Identification API is currently offline (v4->v5 migration)."
+        )
+
     hits: List[BlastHit] = []
     if body.startswith("{") or body.startswith("["):
         data = resp.json()
@@ -729,31 +775,82 @@ def query_bold(
     return hits
 
 
+_EBI_DB_ALIASES: Dict[str, str] = {
+    "ena_sequence": "em_all",
+    "ena_rRNA": "em_ncr_std",
+    "em_rel_std": "em_all",
+}
+_EBI_LIMIT_VALUES: Tuple[int, ...] = (0, 5, 10, 20, 50, 100, 150, 200, 250, 500, 750, 1000)
+
+
+def _snap_ebi_limit(n: int) -> str:
+    """Snap hitlist limit to the smallest discrete EBI ncbiblast value >= n."""
+    if n <= 5:
+        return "5"
+    for val in _EBI_LIMIT_VALUES:
+        if val >= n:
+            return str(val)
+    return "1000"
+
+
+def _extract_ebi_error(text: str) -> str:
+    """Extract <description> text from an EMBL-EBI XML error response."""
+    raw = (text or "").strip()
+    if not raw:
+        return "Unknown error"
+    try:
+        root = ET.fromstring(raw)
+        for elem in root.iter():
+            tag = elem.tag.split("}", 1)[-1]
+            if tag == "description" and elem.text and elem.text.strip():
+                return elem.text.strip()
+    except ET.ParseError:
+        pass
+    match = re.search(r"<description[^>]*>(.*?)</description>", raw, re.DOTALL | re.IGNORECASE)
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    return raw[:300]
+
+
+def _raise_for_ebi_status(resp: Any) -> None:
+    """Raise a clear RuntimeError with XML error description on EBI 4xx/5xx."""
+    status_code = getattr(resp, "status_code", 200)
+    if status_code >= 400:
+        desc = _extract_ebi_error(getattr(resp, "text", ""))
+        raise RuntimeError(f"EMBL-EBI BLAST HTTP {status_code}: {desc}")
+    resp.raise_for_status()
+
+
 def query_ebi(
     sequence: str,
-    database: str = "ena_sequence",
+    database: str = "em_all",
     hitlist_size: int = 10,
-    email: str = "sanger-cli@example.org",
+    email: Optional[str] = None,
     poll_interval: int = 5,
     max_wait_seconds: int = 300,
     timeout: int = 30,
 ) -> List[BlastHit]:
     """Submit sequence to EMBL-EBI NCBI BLAST REST API, poll status, and parse XML."""
     clean_seq = _clean_sequence(sequence)
+    db_key = (database or "em_all").strip()
+    resolved_db = _EBI_DB_ALIASES.get(db_key, db_key)
+    limit_str = _snap_ebi_limit(hitlist_size)
+    resolved_email = (email or "").strip() or get_saved_email()
+
     run_resp = requests.post(
         f"{EBI_BLAST_BASE_URL}/run",
         data={
-            "email": email,
+            "email": resolved_email,
             "program": "blastn",
             "stype": "dna",
             "sequence": clean_seq,
-            "database": database or "ena_sequence",
-            "alignments": str(hitlist_size),
-            "scores": str(hitlist_size),
+            "database": resolved_db,
+            "alignments": limit_str,
+            "scores": limit_str,
         },
         timeout=timeout,
     )
-    run_resp.raise_for_status()
+    _raise_for_ebi_status(run_resp)
     job_id = run_resp.text.strip()
     if not job_id:
         raise RuntimeError("EMBL-EBI BLAST job ID alınamadı.")
@@ -761,14 +858,14 @@ def query_ebi(
     elapsed = 0
     while elapsed <= max_wait_seconds:
         st_resp = requests.get(f"{EBI_BLAST_BASE_URL}/status/{job_id}", timeout=timeout)
-        st_resp.raise_for_status()
+        _raise_for_ebi_status(st_resp)
         status = st_resp.text.strip().upper()
         if status == "FINISHED":
             xml_resp = requests.get(
                 f"{EBI_BLAST_BASE_URL}/result/{job_id}/xml",
                 timeout=timeout,
             )
-            xml_resp.raise_for_status()
+            _raise_for_ebi_status(xml_resp)
             return _parse_blast_xml(xml_resp.text, max_hits=hitlist_size)
         if status in ("FAILURE", "ERROR", "NOT_FOUND"):
             raise RuntimeError(f"EMBL-EBI BLAST başarısız oldu (status={status}, job={job_id}).")
@@ -815,6 +912,23 @@ def _parse_json_hits(records: Sequence[Dict[str, Any]], qlen: int, hitlist_size:
     return hits
 
 
+def _ddbj_request(method: str, url: str, **kwargs: Any) -> requests.Response:
+    """Execute an HTTP request against DDBJ BLAST API with clear network/SSL errors."""
+    fn = requests.post if method.upper() == "POST" else requests.get
+    try:
+        resp = fn(url, **kwargs)
+        resp.raise_for_status()
+        return resp
+    except requests.exceptions.SSLError as exc:
+        raise RuntimeError(
+            f"DDBJ BLAST API is currently unreachable from this network/endpoint (SSL error: {exc})."
+        ) from exc
+    except requests.exceptions.RequestException as exc:
+        raise RuntimeError(
+            f"DDBJ BLAST API is currently unreachable from this network/endpoint: {exc}"
+        ) from exc
+
+
 def query_ddbj(
     sequence: str,
     database: str = "ddbjall",
@@ -825,7 +939,8 @@ def query_ddbj(
 ) -> List[BlastHit]:
     """Query DDBJ BLAST web API and return BlastHit list."""
     clean_seq = _clean_sequence(sequence)
-    resp = requests.post(
+    resp = _ddbj_request(
+        "POST",
         DDBJ_BLAST_URL,
         json={
             "program": "blastn",
@@ -836,7 +951,6 @@ def query_ddbj(
         },
         timeout=timeout,
     )
-    resp.raise_for_status()
     body = resp.text.strip()
 
     if body.lstrip().startswith("<?xml") or "<BlastOutput>" in body:
@@ -854,8 +968,7 @@ def query_ddbj(
 
     elapsed = 0
     while elapsed <= max_wait_seconds:
-        st_resp = requests.get(f"{DDBJ_BLAST_URL}/{job_id}", timeout=timeout)
-        st_resp.raise_for_status()
+        st_resp = _ddbj_request("GET", f"{DDBJ_BLAST_URL}/{job_id}", timeout=timeout)
         st_text = st_resp.text.strip()
         if st_text.lstrip().startswith("<?xml") or "<BlastOutput>" in st_text:
             return _parse_blast_xml(st_text, max_hits=hitlist_size)

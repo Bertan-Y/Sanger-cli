@@ -13,6 +13,7 @@ from Bio import SeqIO
 
 from . import __version__
 from .ab1_io import (
+    FASTA_EXTENSIONS,
     ab1_to_fasta,
     ab1_to_fastq,
     batch_ab1_to_fasta,
@@ -30,10 +31,13 @@ from .blast_providers import (
     get_provider_label,
     get_saved_api_key,
     get_saved_db_path,
+    get_saved_email,
+    has_custom_email,
     load_custom_databases,
     remove_custom_database,
     save_api_key,
     save_db_path,
+    save_email,
 )
 from .i18n import init_lang, prompt_language_selection, t
 from .qc import (
@@ -615,16 +619,16 @@ def _menu_convert(work_dir: Path) -> None:
 
     elif choice == "3":
         fa_files = sorted(
-            p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() in (".fasta", ".fa", ".fna")
+            p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() in FASTA_EXTENSIONS
         )
         if not fa_files and (work_dir / "fasta").is_dir():
             fa_files = sorted(
                 p
                 for p in (work_dir / "fasta").iterdir()
-                if p.is_file() and p.suffix.lower() in (".fasta", ".fa", ".fna")
+                if p.is_file() and p.suffix.lower() in FASTA_EXTENSIONS
             )
         if not fa_files:
-            print("[!] Klasörde (veya fasta/ alt klasöründe) .fasta/.fa/.fna dosyası yok.")
+            print("[!] Klasörde (veya fasta/ alt klasöründe) .fasta/.fas/.fa/.fna dosyası yok.")
             return
         for i, p in enumerate(fa_files, 1):
             rel = p.relative_to(work_dir)
@@ -655,7 +659,7 @@ def _menu_convert(work_dir: Path) -> None:
     prompt_save_txt("\n".join(summary_lines) + "\n", work_dir, "format_donusum_ozeti.txt")
 
 
-_BLAST_FASTA_EXTS = (".fasta", ".fas", ".fa", ".fna")
+_BLAST_FASTA_EXTS = FASTA_EXTENSIONS
 _BLAST_FASTQ_EXTS = (".fastq", ".fq")
 _BLAST_ALL_EXTS = (".ab1",) + _BLAST_FASTQ_EXTS + _BLAST_FASTA_EXTS
 
@@ -1172,10 +1176,11 @@ def _menu_settings() -> None:
         print(t("settings.menu.1"))
         print(t("settings.menu.2"))
         print(t("settings.menu.3"))
+        print(t("settings.menu.4"))
         print(t("settings.menu.back"))
         choice = input(t("cli.menu.prompt")).strip()
 
-        if choice in ("0", "4"):
+        if choice == "0":
             return
         if choice == "1":
             chosen = prompt_language_selection()
@@ -1226,6 +1231,24 @@ def _menu_settings() -> None:
                 print(t("settings.db.removed", name=target["name"], db_id=target["id"]))
             except (ValueError, IndexError):
                 print(t("settings.db.invalid_choice"))
+        elif choice == "4":
+            current = get_saved_email()
+            mode = (
+                t("settings.email.mode_custom")
+                if has_custom_email()
+                else t("settings.email.mode_auto")
+            )
+            print(t("settings.email.current", email=current, mode=mode))
+            raw_email = input(t("settings.email.prompt")).strip()
+            try:
+                saved = save_email(raw_email)
+            except ValueError:
+                print(t("settings.email.invalid"))
+                continue
+            if not raw_email or raw_email.lower() in ("auto", "otomatik"):
+                print(t("settings.email.reset", email=saved))
+            else:
+                print(t("settings.email.saved", email=saved))
         else:
             print(t("settings.menu.invalid"))
 

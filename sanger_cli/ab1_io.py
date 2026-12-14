@@ -16,6 +16,7 @@ ABIF_MAGIC = b"ABIF"
 HEADER_SIZE = 34
 DIR_ENTRY_FMT = ">4sI2H4I"
 DIR_ENTRY_SIZE = 28
+FASTA_EXTENSIONS: Tuple[str, ...] = (".fasta", ".fas", ".fa", ".fna")
 
 # ABIF element types
 ETYPE_BYTE = 1
@@ -529,14 +530,14 @@ def batch_fasta_to_fastq(
     out_dir: Optional[Union[str, Path]] = None,
     default_q: int = 40,
 ) -> List[Path]:
-    """Convert all .fasta/.fa/.fna files in a folder (or ``folder/fasta/``) to .fastq."""
+    """Convert all .fasta/.fas/.fa/.fna files in a folder (or ``folder/fasta/``) to .fastq."""
     root = Path(folder)
     target_dir = Path(out_dir) if out_dir else root / "fastq"
-    fa_files = _list_files(root, (".fasta", ".fa", ".fna"))
+    fa_files = _list_files(root, FASTA_EXTENSIONS)
     if not fa_files:
         fasta_sub = root / "fasta"
         if fasta_sub.is_dir():
-            fa_files = _list_files(fasta_sub, (".fasta", ".fa", ".fna"))
+            fa_files = _list_files(fasta_sub, FASTA_EXTENSIONS)
     outputs: List[Path] = []
     for fa in fa_files:
         out_path = target_dir / f"{fa.stem}.fastq"

@@ -13,13 +13,18 @@ import pytest
 from sanger_cli import i18n
 from sanger_cli.blast_excel import run_blast_batch
 from sanger_cli.blast_providers import (
+    DEFAULT_BLAST_EMAIL,
     PROVIDERS,
+    PROVIDER_MAP,
+    _snap_ebi_limit,
     add_custom_database,
     compute_workers,
     get_all_providers,
     get_provider_description,
     get_provider_label,
     get_saved_db_path,
+    get_saved_email,
+    has_custom_email,
     load_custom_databases,
     parse_fasta_header,
     query_bold,
@@ -29,6 +34,7 @@ from sanger_cli.blast_providers import (
     query_local_db,
     remove_custom_database,
     save_db_path,
+    save_email,
 )
 from sanger_cli.cli import _menu_settings, main as cli_main
 
@@ -187,10 +193,13 @@ def test_query_bold_xml_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_query_ebi_submit_poll_result(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sanger_cli.blast_providers.time.sleep", lambda _s: None)
-    monkeypatch.setattr(
-        "sanger_cli.blast_providers.requests.post",
-        lambda *_a, **_kw: _FakeResponse(text="ncbiblast-R20261215-001"),
-    )
+    captured_posts: List[Dict[str, Any]] = []
+
+    def _fake_post(url: str, data: Dict[str, Any], **_kw: Any) -> _FakeResponse:
+        captured_posts.append({"url": url, "data": data})
+        return _FakeResponse(text="ncbiblast-R20261215-001")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.post", _fake_post)
     statuses = iter(["RUNNING", "FINISHED"])
 
     def _fake_get(url: str, **_kw: Any) -> _FakeResponse:
@@ -201,11 +210,83 @@ def test_query_ebi_submit_poll_result(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError(f"Unexpected URL: {url}")
 
     monkeypatch.setattr("sanger_cli.blast_providers.requests.get", _fake_get)
-    hits = query_ebi("ACGT" * 25, database="ena_sequence", poll_interval=0)
+    hits = query_ebi("ACGT" * 25, database="em_all", hitlist_size=7, poll_interval=0)
     assert len(hits) == 1
     assert hits[0].accession == "LC123456"
     assert hits[0].species == "Bacillus subtilis"
     assert hits[0].strain == "168"
+    assert captured_posts[0]["data"]["database"] == "em_all"
+    assert captured_posts[0]["data"]["alignments"] == "10"
+    assert captured_posts[0]["data"]["scores"] == "10"
+
+
+def test_ebi_provider_databases_and_legacy_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    ebi_spec = PROVIDER_MAP["ebi"]
+    assert ebi_spec.default_db == "em_all"
+    assert ebi_spec.sub_dbs == ("em_all", "em_pro", "em_fun", "em_pln", "em_ncr_std")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.time.sleep", lambda _s: None)
+    submitted_dbs: List[str] = []
+
+    def _fake_post(_url: str, data: Dict[str, Any], **_kw: Any) -> _FakeResponse:
+        submitted_dbs.append(data["database"])
+        return _FakeResponse(text="ncbiblast-R20261215-002")
+
+    def _fake_get(url: str, **_kw: Any) -> _FakeResponse:
+        if "/status/" in url:
+            return _FakeResponse(text="FINISHED")
+        if "/result/" in url:
+            return _FakeResponse(text=_SAMPLE_BLAST_XML)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.post", _fake_post)
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.get", _fake_get)
+
+    for legacy, expected in [
+        ("ena_sequence", "em_all"),
+        ("ena_rRNA", "em_ncr_std"),
+        ("em_rel_std", "em_all"),
+        ("em_pro", "em_pro"),
+    ]:
+        query_ebi("ACGT" * 25, database=legacy, poll_interval=0)
+        assert submitted_dbs[-1] == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (-5, "5"),
+        (0, "5"),
+        (1, "5"),
+        (5, "5"),
+        (6, "10"),
+        (10, "10"),
+        (11, "20"),
+        (20, "20"),
+        (25, "50"),
+        (50, "50"),
+        (101, "150"),
+        (500, "500"),
+        (751, "1000"),
+        (1000, "1000"),
+        (2500, "1000"),
+    ],
+)
+def test_snap_ebi_limit(raw: int, expected: str) -> None:
+    assert _snap_ebi_limit(raw) == expected
+
+
+def test_query_ebi_xml_error_description_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    err_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<error><description>Invalid parameters: database [bad_db]</description></error>"
+    )
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.post",
+        lambda *_a, **_kw: _FakeResponse(text=err_xml, status_code=400),
+    )
+    with pytest.raises(RuntimeError, match=r"EMBL-EBI BLAST HTTP 400: Invalid parameters: database \[bad_db\]"):
+        query_ebi("ACGT" * 25, database="bad_db", poll_interval=0)
 
 
 def test_query_ddbj_xml_and_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -337,6 +418,8 @@ def test_parallel_run_blast_batch_preserves_order_and_uses_workers(
     assert compute_workers("unite", 6) == 4
     assert compute_workers("ncbi", 10) == 4
     assert compute_workers("ncbi", 2) == 2
+    assert compute_workers("ebi", 10) == 2
+    assert compute_workers("ebi", 2) == 2
 
     monkeypatch.setattr("sanger_cli.blast_providers.shutil.which", lambda _b: None)
     db_fasta = tmp_path / "silva.fasta"
@@ -494,7 +577,7 @@ def test_menu_settings_language_switch_and_add_custom_db(
             str(db_file),
             "3",
             "0",
-            "4",
+            "0",
         ]
     )
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
@@ -517,3 +600,138 @@ def test_menu_settings_language_switch_and_add_custom_db(
     rc = cli_main([str(tmp_path)])
     assert rc == 0
     assert (tmp_path / "custom_interactive.xlsx").is_file()
+
+
+def test_query_bold_offline_html_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sanger_cli.blast_providers import BOLD_API_URL
+
+    assert BOLD_API_URL == "https://v4.boldsystems.org/index.php/API_Public/sequence"
+
+    html_offline = (
+        "<!DOCTYPE html><html><head><title>BOLD Public Offline</title></head>"
+        "<body><h1>BOLD Public Offline</h1><p>v4->v5 migration</p></body></html>"
+    )
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.get",
+        lambda *_a, **_kw: _FakeResponse(text=html_offline),
+    )
+    with pytest.raises(RuntimeError, match="offline"):
+        query_bold("ACGT" * 20, database="COX1")
+
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.get",
+        lambda *_a, **_kw: _FakeResponse(text="<html><body>Maintenance</body></html>"),
+    )
+    with pytest.raises(RuntimeError, match="BOLD Systems"):
+        query_bold("ACGT" * 20, database="COX1")
+
+
+def test_query_ddbj_ssl_and_request_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests as _requests
+
+    def _raise_ssl(*_a: Any, **_kw: Any) -> _FakeResponse:
+        raise _requests.exceptions.SSLError("certificate verify failed")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.post", _raise_ssl)
+    with pytest.raises(RuntimeError, match="unreachable"):
+        query_ddbj("ACGT" * 25, database="ddbjall")
+
+    def _raise_conn(*_a: Any, **_kw: Any) -> _FakeResponse:
+        raise _requests.exceptions.ConnectionError("connection refused")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.post", _raise_conn)
+    with pytest.raises(RuntimeError, match="DDBJ BLAST API is currently unreachable"):
+        query_ddbj("ACGT" * 25, database="ddbjall")
+
+
+def test_blast_email_config_and_ebi_submission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SANGER_CLI_EMAIL", raising=False)
+    assert get_saved_email() == DEFAULT_BLAST_EMAIL
+    assert not has_custom_email()
+
+    assert save_email("researcher@lab.org") == "researcher@lab.org"
+    assert get_saved_email() == "researcher@lab.org"
+    assert has_custom_email()
+
+    captured_email: Dict[str, str] = {}
+
+    def _fake_post(_url: str, data: Dict[str, Any], **_kw: Any) -> _FakeResponse:
+        captured_email["ebi"] = str(data.get("email", ""))
+        return _FakeResponse(text="EBI-JOB-EMAIL-1")
+
+    def _fake_get(url: str, **_kw: Any) -> _FakeResponse:
+        if "/status/" in url:
+            return _FakeResponse(text="FINISHED")
+        return _FakeResponse(text=_SAMPLE_BLAST_XML)
+
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.post", _fake_post)
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.get", _fake_get)
+    hits = query_ebi("ACGT" * 25, poll_interval=0)
+    assert len(hits) == 1
+    assert captured_email["ebi"] == "researcher@lab.org"
+
+    assert save_email("") == DEFAULT_BLAST_EMAIL
+    assert get_saved_email() == DEFAULT_BLAST_EMAIL
+    assert not has_custom_email()
+
+    with pytest.raises(ValueError):
+        save_email("invalid-email")
+
+
+def test_ncbi_submit_qblast_uses_saved_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import _submit_qblast
+
+    monkeypatch.delenv("SANGER_CLI_EMAIL", raising=False)
+    save_email("ncbi-user@lab.org")
+
+    captured: Dict[str, Any] = {}
+
+    def _fake_post(_url: str, data: Dict[str, Any], **_kw: Any) -> _FakeResponse:
+        captured.update(data)
+        return _FakeResponse(text="RID = TESTRID123\nRTOE = 5\n")
+
+    monkeypatch.setattr("sanger_cli.blast_excel.requests.post", _fake_post)
+    rid, rtoe = _submit_qblast("ACGT" * 25)
+    assert rid == "TESTRID123"
+    assert rtoe == 5
+    assert captured["EMAIL"] == "ncbi-user@lab.org"
+
+
+@pytest.mark.parametrize("lang", ["tr", "en"])
+def test_menu_settings_email_option_4(
+    lang: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("SANGER_CLI_EMAIL", raising=False)
+    i18n.set_lang(lang)
+
+    answers = iter(
+        [
+            "4",
+            "not-an-email",
+            "4",
+            "bio@institute.edu",
+            "4",
+            "auto",
+            "0",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    _menu_settings()
+    out = capsys.readouterr().out
+    assert DEFAULT_BLAST_EMAIL in out
+    assert "bio@institute.edu" in out
+    assert get_saved_email() == DEFAULT_BLAST_EMAIL
+    if lang == "tr":
+        assert "Otomatik" in out
+        assert "Geçersiz e-posta" in out
+    else:
+        assert "Automatic" in out
+        assert "Invalid email" in out
+

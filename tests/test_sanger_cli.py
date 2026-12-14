@@ -694,4 +694,36 @@ class TestCLI:
         fq_files = list((work_dir / "fastq").glob("*.fastq"))
         assert len(fq_files) == 2
 
+    def test_fas_extension_discovery_convert_and_blast(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from sanger_cli.cli import _classify_file_type
+
+        fas_file = tmp_path / "A12+50-27F.fas"
+        fas_file.write_text(">A12+50-27F\n" + ("ACGT" * 25) + "\n", encoding="utf-8")
+
+        # Folder Explorer classification
+        assert _classify_file_type(fas_file) == "FASTA"
+
+        # batch_fasta_to_fastq & convert subcommand discovery
+        fq_outs = batch_fasta_to_fastq(tmp_path, default_q=32)
+        assert len(fq_outs) == 1
+        assert fq_outs[0] == tmp_path / "fastq" / "A12+50-27F.fastq"
+        assert fq_outs[0].exists()
+
+        # _scan_blast_candidates discovery
+        candidates = _scan_blast_candidates(tmp_path)
+        assert fas_file in candidates
+
+        # blast subcommand discovery for .fas files
+        hits = _parse_blast_xml(_build_mock_blast_xml(query_len=100), max_hits=5)
+        monkeypatch.setattr("sanger_cli.blast_excel.blast_sequence", lambda *_a, **_kw: hits)
+        monkeypatch.setattr("sanger_cli.blast_excel.time.sleep", lambda _s: None)
+        rc = cli_main(["blast", "-d", str(tmp_path), "--out-xlsx", "fas_blast.xlsx"])
+        assert rc == 0
+        assert (tmp_path / "fas_blast.xlsx").exists()
+
+
 

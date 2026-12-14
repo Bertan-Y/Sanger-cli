@@ -3,6 +3,7 @@
 __version__ = "1.0.0"
 
 from .ab1_io import (
+    FASTA_EXTENSIONS,
     AbifRecord,
     ab1_to_fasta,
     ab1_to_fastq,
@@ -28,6 +29,7 @@ from .blast_excel import BlastHit, blast_sequence, export_blast_excel, run_blast
 
 __all__ = [
     "__version__",
+    "FASTA_EXTENSIONS",
     "AbifRecord",
     "read_ab1",
     "write_updated_ab1",

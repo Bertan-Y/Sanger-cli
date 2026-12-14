@@ -123,9 +123,15 @@ def _submit_qblast(
     entrez_query: Optional[str] = None,
     hitlist_size: int = 10,
     timeout: int = 30,
+    email: Optional[str] = None,
 ) -> Tuple[str, int]:
     """Submit a sequence to NCBI QBLAST and return (RID, RTOE)."""
     db_name = SUPPORTED_DATABASES.get(database, (database, ""))[0]
+    resolved_email = (email or "").strip()
+    if not resolved_email:
+        from .blast_providers import get_saved_email
+
+        resolved_email = get_saved_email()
     payload = {
         "CMD": "Put",
         "PROGRAM": "blastn",
@@ -133,6 +139,7 @@ def _submit_qblast(
         "QUERY": sequence,
         "HITLIST_SIZE": str(hitlist_size),
         "FORMAT_TYPE": "XML",
+        "EMAIL": resolved_email,
     }
     if entrez_query:
         payload["ENTREZ_QUERY"] = entrez_query
@@ -253,6 +260,7 @@ def blast_sequence(
     entrez_query: Optional[str] = None,
     hitlist_size: int = 10,
     max_retries: int = 2,
+    email: Optional[str] = None,
 ) -> List[BlastHit]:
     """Query NCBI BLAST for a DNA sequence and return up to `hitlist_size` BlastHits."""
     clean_seq = re.sub(r"[^ACGTNacgtn]", "", sequence)
@@ -267,6 +275,7 @@ def blast_sequence(
                 database=database,
                 entrez_query=entrez_query,
                 hitlist_size=hitlist_size,
+                email=email,
             )
             xml_text = _poll_qblast(rid, initial_wait=max(6, min(rtoe, 12)))
             return _parse_blast_xml(xml_text, max_hits=hitlist_size)
