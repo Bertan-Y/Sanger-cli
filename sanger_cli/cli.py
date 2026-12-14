@@ -53,6 +53,15 @@ from .qc import (
     write_qc_reports,
 )
 from .recall import RecallParams, recall_ab1
+from .assemble import assemble_pair, batch_assemble, pair_reads
+from .variant import (
+    VariantCall,
+    call_variants_from_file,
+    export_variants_excel,
+    export_variants_tsv,
+    export_variants_vcf,
+)
+from .report import generate_html_report
 
 
 def _configure_windows_console() -> None:
@@ -1289,6 +1298,140 @@ def _menu_settings() -> None:
             print(t("settings.menu.invalid"))
 
 
+def _menu_assemble(work_dir: Path) -> None:
+    """Interactive F+R consensus assembly menu."""
+    print(t("menu.assemble.title"))
+    print(t("menu.assemble.mode_auto"))
+    print(t("menu.assemble.mode_pair"))
+    print(t("menu.assemble.mode_back"))
+    mode = input(t("menu.assemble.prompt")).strip() or "1"
+    if mode == "0":
+        return
+
+    raw_ov = input(t("menu.assemble.overlap_prompt")).strip()
+    min_overlap = int(raw_ov) if raw_ov else 20
+    raw_id = input(t("menu.assemble.identity_prompt")).strip()
+    min_identity = float(raw_id) if raw_id else 0.75
+    raw_out = input(t("menu.assemble.out_dir_prompt")).strip()
+    out_dir = (Path(raw_out).expanduser() if raw_out else (work_dir / "consensus"))
+    if not out_dir.is_absolute():
+        out_dir = work_dir / out_dir
+
+    try:
+        if mode == "2":
+            fwd_raw = input(t("menu.assemble.fwd_prompt")).strip()
+            rev_raw = input(t("menu.assemble.rev_prompt")).strip()
+            resolved = _resolve_input_files([fwd_raw, rev_raw], work_dir)
+            if resolved is None:
+                return
+            res = assemble_pair(
+                resolved[0],
+                resolved[1],
+                out_dir=out_dir,
+                min_overlap=min_overlap,
+                min_identity=min_identity,
+            )
+            print(
+                t(
+                    "menu.assemble.done_pair",
+                    length=len(res.consensus_seq),
+                    overlap=res.overlap_len,
+                    identity=res.identity_pct / 100.0,
+                    out_dir=out_dir,
+                )
+            )
+        else:
+            results = batch_assemble(
+                work_dir,
+                out_dir=out_dir,
+                min_overlap=min_overlap,
+                min_identity=min_identity,
+            )
+            if not results:
+                print(t("menu.assemble.no_pairs"))
+                return
+            print(t("menu.assemble.done_batch", count=len(results), out_dir=out_dir))
+    except Exception as exc:
+        print(t("menu.assemble.err", err=exc), file=sys.stderr)
+
+
+def _menu_variant(work_dir: Path) -> None:
+    """Interactive variant calling menu."""
+    print(t("menu.variant.title"))
+    raw_ref = input(t("menu.variant.ref_prompt")).strip()
+    if not raw_ref:
+        return
+    ref_cand = Path(raw_ref).expanduser()
+    if not ref_cand.is_file():
+        ref_cand = work_dir / raw_ref
+    if not ref_cand.is_file():
+        print(t("menu.variant.ref_not_found", path=raw_ref), file=sys.stderr)
+        return
+
+    raw_samples = input(t("menu.variant.sample_prompt")).strip()
+    if raw_samples:
+        parts = [s for s in raw_samples.replace(",", " ").split() if s]
+        sample_files = _resolve_input_files(parts, work_dir)
+        if sample_files is None:
+            return
+    else:
+        sample_files = sorted(
+            p
+            for p in work_dir.iterdir()
+            if p.is_file()
+            and p.suffix.lower() in {".ab1", ".fastq", ".fq", ".fasta", ".fa", ".fna"}
+            and p.resolve() != ref_cand.resolve()
+        )
+    if not sample_files:
+        print(t("menu.variant.sample_not_found"), file=sys.stderr)
+        return
+
+    fmt = (input(t("menu.variant.format_prompt")).strip().lower() or "all")
+    if fmt not in {"tsv", "vcf", "xlsx", "all"}:
+        fmt = "all"
+    raw_out = input(t("menu.variant.out_dir_prompt")).strip()
+    out_dir = Path(raw_out).expanduser() if raw_out else (work_dir / "variants")
+    if not out_dir.is_absolute():
+        out_dir = work_dir / out_dir
+
+    try:
+        variants_by_sample: Dict[str, List[VariantCall]] = {}
+        for src in sample_files:
+            calls = call_variants_from_file(src, ref_cand)
+            sample_name = src.stem
+            variants_by_sample[sample_name] = calls
+            if fmt in {"tsv", "all"}:
+                export_variants_tsv(calls, out_dir / f"{sample_name}_variants.tsv", sample_name=sample_name)
+            if fmt in {"vcf", "all"}:
+                export_variants_vcf(calls, out_dir / f"{sample_name}_variants.vcf", sample_name=sample_name)
+            print(t("menu.variant.done", sample=sample_name, count=len(calls), out_dir=out_dir))
+        if fmt in {"xlsx", "all"} and variants_by_sample:
+            export_variants_excel(variants_by_sample, out_dir / "variants_report.xlsx")
+    except Exception as exc:
+        print(t("menu.variant.err", err=exc), file=sys.stderr)
+
+
+def _menu_report(work_dir: Path, thresholds: QCThresholds) -> None:
+    """Interactive HTML/SVG plate & chromatogram report menu."""
+    print(t("menu.report.title"))
+    raw_out = input(t("menu.report.out_prompt")).strip() or "sanger_report.html"
+    out_cand = Path(raw_out).expanduser()
+    out_html = out_cand if out_cand.is_absolute() else (work_dir / out_cand)
+    raw_traces = input(t("menu.report.max_traces_prompt")).strip()
+    max_traces = int(raw_traces) if raw_traces else 96
+
+    try:
+        out_path = generate_html_report(
+            work_dir,
+            out_html,
+            thresholds=thresholds,
+            max_traces=max_traces,
+        )
+        print(t("menu.report.done", path=out_path))
+    except Exception as exc:
+        print(t("menu.report.err", err=exc), file=sys.stderr)
+
+
 def run_interactive(work_dir: Path) -> int:
     """Launch the interactive Turkish CLI menu."""
     thresholds = QCThresholds()
@@ -1304,6 +1447,9 @@ def run_interactive(work_dir: Path) -> int:
         print(t("cli.menu.5"))
         print(t("cli.menu.6"))
         print(t("cli.menu.7"))
+        print(t("menu.main.opt8"))
+        print(t("menu.main.opt9"))
+        print(t("menu.main.opt10"))
         print(t("cli.menu.help"))
         print(t("cli.menu.exit"))
         print(t("cli.menu.shortcuts"))
@@ -1330,6 +1476,12 @@ def run_interactive(work_dir: Path) -> int:
             _menu_settings()
         elif choice == "7":
             work_dir = _menu_folder_explorer(work_dir)
+        elif choice == "8":
+            _menu_assemble(work_dir)
+        elif choice == "9":
+            _menu_variant(work_dir)
+        elif choice == "10":
+            _menu_report(work_dir, thresholds)
         elif lower in ("ls", "dir"):
             _print_directory_listing(work_dir, show_hidden=False)
         elif choice == "..":
@@ -1347,7 +1499,7 @@ def run_interactive(work_dir: Path) -> int:
             print(t("cli.menu.invalid"))
 
 
-_SUBCOMMANDS = frozenset({"qc", "recall", "convert", "blast"})
+_SUBCOMMANDS = frozenset({"qc", "recall", "convert", "blast", "assemble", "variant", "report"})
 
 _MAIN_EPILOG = """\
 Alt Komutlar:
@@ -1665,6 +1817,75 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         help="Çıktı Excel dosyası (varsayılan: blast_sonuclari.xlsx)",
     )
 
+    # --- assemble ---
+    p_asm = subparsers.add_parser(
+        "assemble",
+        help="Forward/Reverse (F+R) okuma çiftlerini konsensüs dizide birleştir",
+        description="Aynı örneğe ait ileri (F) ve geri (R) Sanger okumalarını eşleştirip kalite ağırlıklı konsensüs üretir.",
+        epilog=(
+            "Örnekler:\n"
+            "  sanger-cli assemble -d ./ornekler\n"
+            "  sanger-cli assemble S1_27F.ab1 S1_1492R.ab1 -o ./consensus\n"
+            "  sanger-cli assemble -d ./ornekler --min-overlap 25 --min-identity 0.8\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_asm.add_argument(
+        "files",
+        nargs="*",
+        metavar="FILE",
+        help="Birleştirilecek .ab1 / .fastq / .fasta dosyaları (boş ise klasörden taranır)",
+    )
+    p_asm.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_asm.add_argument("-o", "--out-dir", default=None, metavar="OUT_DIR", help="Çıktı klasörü (varsayılan: consensus/)")
+    p_asm.add_argument("--min-overlap", type=int, default=20, metavar="N", help="Minimum örtüşme bp (varsayılan: 20)")
+    p_asm.add_argument("--min-identity", type=float, default=0.75, metavar="F", help="Minimum benzerlik oranı (varsayılan: 0.75)")
+
+    # --- variant ---
+    p_var = subparsers.add_parser(
+        "variant",
+        help="Referans FASTA ile SNP/InDel varyant çağırma",
+        description="Sanger (.ab1/.fastq/.fasta) örneklerini referans FASTA ile hizalayıp SNP/InDel varyantlarını TSV/VCF/Excel olarak raporlar.",
+        epilog=(
+            "Örnekler:\n"
+            "  sanger-cli variant ornek1.ab1 -r ref.fasta\n"
+            "  sanger-cli variant ornek1.ab1 ornek2.ab1 -r ref.fasta --format vcf -o ./variants\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_var.add_argument("files", nargs="+", metavar="FILE", help="Varyant çağrılacak .ab1 / .fastq / .fasta dosyaları")
+    p_var.add_argument("-r", "--ref", required=True, metavar="REF_FASTA", help="Referans FASTA dosyası")
+    p_var.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_var.add_argument("-o", "--out-dir", default=None, metavar="OUT_DIR", help="Çıktı klasörü (varsayılan: variants/)")
+    p_var.add_argument(
+        "--format",
+        choices=["tsv", "vcf", "xlsx", "all"],
+        default="all",
+        help="Çıktı formatı (varsayılan: all)",
+    )
+
+    # --- report ---
+    p_rep = subparsers.add_parser(
+        "report",
+        help="96-well plaka ısı haritası ve etkileşimli SVG kromatogram HTML raporu",
+        description="Klasördeki veya seçilen .ab1/.fastq dosyaları için çevrimdışı etkileşimli HTML/SVG raporu üretir.",
+        epilog=(
+            "Örnekler:\n"
+            "  sanger-cli report -d ./ornekler -o sanger_report.html\n"
+            "  sanger-cli report ornek1.ab1 ornek2.ab1 --max-traces 48 -o rapor.html\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_rep.add_argument(
+        "files",
+        nargs="*",
+        metavar="FILE",
+        help="Rapora dahil edilecek .ab1 / .fastq dosyaları (boş ise klasörden taranır)",
+    )
+    p_rep.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_rep.add_argument("-o", "--out", default="sanger_report.html", metavar="OUT_HTML", help="Çıktı HTML dosyası (varsayılan: sanger_report.html)")
+    p_rep.add_argument("--max-traces", type=int, default=96, metavar="N", help="Gömülecek maksimum kromatogram izi (varsayılan: 96)")
+
     return dict(subparsers.choices)
 
 
@@ -1836,6 +2057,145 @@ def _cmd_blast(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_assemble(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+
+    try:
+        if args.files:
+            resolved = _resolve_input_files(args.files, work_dir)
+            if resolved is None:
+                return 1
+            if len(resolved) == 2:
+                paired = pair_reads(resolved)
+                fwd_p, rev_p = (paired[0][1], paired[0][2]) if paired else (resolved[0], resolved[1])
+                target_out = out_dir if out_dir is not None else (work_dir / "consensus")
+                res = assemble_pair(
+                    fwd_p,
+                    rev_p,
+                    out_dir=target_out,
+                    min_overlap=args.min_overlap,
+                    min_identity=args.min_identity,
+                )
+                print(
+                    f"[+] {fwd_p.name} + {rev_p.name} -> {len(res.consensus_seq)} bp "
+                    f"(overlap={res.overlap_len}, identity={res.identity_pct:.1f}%) -> {target_out}"
+                )
+                return 0
+
+            results = batch_assemble(
+                resolved,
+                out_dir=out_dir,
+                min_overlap=args.min_overlap,
+                min_identity=args.min_identity,
+            )
+        else:
+            results = batch_assemble(
+                work_dir,
+                out_dir=out_dir,
+                min_overlap=args.min_overlap,
+                min_identity=args.min_identity,
+            )
+    except Exception as exc:
+        print(f"[!] Birleştirme hatası: {exc}", file=sys.stderr)
+        return 1
+
+    if not results:
+        print("[i] Eşleşen F+R okuma çifti bulunamadı.")
+        return 0
+
+    for sample_base, fasta_p, _fastq_p, res in results:
+        print(
+            f"[+] {sample_base}: {len(res.consensus_seq)} bp "
+            f"(overlap={res.overlap_len}, identity={res.identity_pct:.1f}%) -> {fasta_p}"
+        )
+    return 0
+
+
+def _cmd_variant(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+
+    ref_cand = Path(args.ref).expanduser()
+    if not ref_cand.is_file():
+        ref_cand = work_dir / args.ref
+    if not ref_cand.is_file():
+        print(f"[!] Referans FASTA bulunamadı: {args.ref}", file=sys.stderr)
+        return 1
+
+    resolved = _resolve_input_files(args.files, work_dir)
+    if resolved is None:
+        return 1
+
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (work_dir / "variants")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fmt = args.format
+
+    variants_by_sample: Dict[str, List[VariantCall]] = {}
+    errors = 0
+    for src in resolved:
+        try:
+            calls = call_variants_from_file(src, ref_cand)
+            sample_name = src.stem
+            variants_by_sample[sample_name] = calls
+            outputs: List[Path] = []
+            if fmt in {"tsv", "all"}:
+                outputs.append(
+                    export_variants_tsv(calls, out_dir / f"{sample_name}_variants.tsv", sample_name=sample_name)
+                )
+            if fmt in {"vcf", "all"}:
+                outputs.append(
+                    export_variants_vcf(calls, out_dir / f"{sample_name}_variants.vcf", sample_name=sample_name)
+                )
+            print(f"[+] {sample_name}: {len(calls)} varyant -> {', '.join(str(p) for p in outputs) or out_dir}")
+        except Exception as exc:
+            print(f"[!] {src.name} hata: {exc}", file=sys.stderr)
+            errors += 1
+
+    if fmt in {"xlsx", "all"} and variants_by_sample:
+        xlsx_path = export_variants_excel(variants_by_sample, out_dir / "variants_report.xlsx")
+        print(f"[+] Excel kaydedildi: {xlsx_path}")
+
+    return 1 if errors else 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+
+    if args.files:
+        resolved = _resolve_input_files(args.files, work_dir)
+        if resolved is None:
+            return 1
+        input_source: object = resolved
+    else:
+        input_source = work_dir
+
+    out_cand = Path(args.out).expanduser()
+    out_html = out_cand if out_cand.is_absolute() else (work_dir / out_cand)
+
+    try:
+        out_path = generate_html_report(
+            input_source,  # type: ignore[arg-type]
+            out_html,
+            max_traces=args.max_traces,
+        )
+    except Exception as exc:
+        print(f"[!] Rapor oluşturma hatası: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"[+] HTML/SVG raporu oluşturuldu: {out_path}")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     _configure_windows_console()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1857,6 +2217,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_convert(sub_args)
         if cmd == "blast":
             return _cmd_blast(sub_args)
+        if cmd == "assemble":
+            return _cmd_assemble(sub_args)
+        if cmd == "variant":
+            return _cmd_variant(sub_args)
+        if cmd == "report":
+            return _cmd_report(sub_args)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
