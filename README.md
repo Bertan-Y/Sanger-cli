@@ -133,6 +133,9 @@ sanger-cli /path/to/samples
   5  QC & Folder Settings  — QC thresholds and working directory
   6  Settings              — Language and custom BLAST databases
   7  Folder Explorer (List Contents / Change Directory)
+  8  F+R Consensus Assemble  — Merge forward/reverse reads (assemble)
+  9  Variant Calling         — SNP/InDel calling vs reference FASTA (variant)
+ 10  HTML/SVG Report         — 96-well plate + chromatogram report (report)
   ?  Help                  — Command-line and usage summary
   0  Exit
   Shortcuts : ls/dir (list) | .. (parent) | cd <path> (change directory)
@@ -166,6 +169,9 @@ sanger-cli recall sample_E12.ab1
 # Full-trace re-calling with tuned curvature weight and custom output folder
 sanger-cli recall sample_E12.ab1 sample_B12.ab1 \
   --mode full_trace --curv-weight 2.0 --spacing 11.5 --min-amp 25 -o ./recalled
+
+# Mixed-peak (heterozygous IUPAC) detection with trace smoothing and baseline subtraction
+sanger-cli recall sample_E12.ab1 --mixed-peak-ratio 0.35 --smooth --baseline-subtract
 ```
 
 ### 3. Format Conversion (`convert`)
@@ -173,6 +179,9 @@ sanger-cli recall sample_E12.ab1 sample_B12.ab1 \
 ```bash
 # .ab1 -> .fasta with Q>=20 quality trimming
 sanger-cli convert ab12fasta -d ./samples --min-q 20
+
+# .ab1 -> .fasta with Mott quality trimming and automatic primer/adapter trimming
+sanger-cli convert ab12fasta -d ./samples --trim-method mott --trim-primers
 
 # .ab1 -> .fastq for specific files
 sanger-cli convert ab12fastq sample1.ab1 sample2.ab1
@@ -196,6 +205,46 @@ sanger-cli blast -d ./samples --provider unite --db-path /data/unite_its.fasta -
 
 # EzBioCloud 16S rRNA (via API key or local FASTA)
 sanger-cli blast -d ./samples --provider ezbiocloud --api-key "$EZBIOCLOUD_API_KEY" -o ezbio.xlsx
+```
+
+### 5. F+R Consensus Assembly (`assemble`)
+
+```bash
+# Auto-pair and assemble all Forward + Reverse reads in a folder
+sanger-cli assemble -d ./samples --min-overlap 20 --min-identity 0.75
+
+# Assemble a specific F+R pair and write consensus outputs to a custom folder
+sanger-cli assemble sample_27F.ab1 sample_1492R.ab1 -o ./consensus
+```
+
+### 6. Reference Alignment & Variant Calling (`variant`)
+
+```bash
+# Align a trace against a reference FASTA and export all report formats (VCF, TSV, JSON)
+sanger-cli variant sample.ab1 -r reference.fasta --format all
+
+# Batch variant calling on a folder, exporting VCF files to ./variants
+sanger-cli variant -d ./samples -r ref.fasta --format vcf -o ./variants
+```
+
+### 7. Interactive Offline HTML/SVG Report (`report`)
+
+```bash
+# Generate a self-contained offline 96-well plate + chromatogram HTML/SVG report
+sanger-cli report -d ./samples -o sanger_report.html --max-traces 96
+```
+
+### 8. Self-Update (`update`)
+
+```bash
+# Check if a newer release is available on GitHub
+sanger-cli update --check
+
+# Cleanly update sanger-cli to the latest release without dependency conflicts
+sanger-cli update
+
+# Force pure-Python update (skip Rust/maturin native extension build)
+sanger-cli update --pure-python
 ```
 
 ---

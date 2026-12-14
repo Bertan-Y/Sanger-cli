@@ -133,6 +133,9 @@ sanger-cli /veri/ornekler
   5  QC ve Klasör Ayarları — QC eşikleri ve çalışma klasörü
   6  Ayarlar               — Dil ve özel BLAST veritabanları
   7  Klasör Gezgini (İçerik Listele / Klasör Değiştir)
+  8  F+R Konsensüs Birleştir — İleri/geri okumaları birleştir (assemble)
+  9  Varyant Çağırma       — Referans FASTA ile SNP/InDel analizi (variant)
+ 10  HTML/SVG Rapor        — 96-well plaka + kromatogram raporu (report)
   ?  Yardım                — Komut satırı ve kullanım özeti
   0  Çıkış
   Kısayollar: ls/dir (listele) | .. (üst klasör) | cd <yol> (klasör değiştir)
@@ -166,6 +169,9 @@ sanger-cli recall ornek_E12.ab1
 # Tüm iz üzerinde eğrilik ağırlığı ve özel çıktı klasörü ile yeniden çağırma
 sanger-cli recall ornek_E12.ab1 ornek_B12.ab1 \
   --mode full_trace --curv-weight 2.0 --spacing 11.5 --min-amp 25 -o ./cikti_recall
+
+# İz yumuşatma ve taban çizgisi çıkarma ile karışık pik (heterozigot IUPAC) tespiti
+sanger-cli recall ornek_E12.ab1 --mixed-peak-ratio 0.35 --smooth --baseline-subtract
 ```
 
 ### 3. Format Dönüşümü (`convert`)
@@ -173,6 +179,9 @@ sanger-cli recall ornek_E12.ab1 ornek_B12.ab1 \
 ```bash
 # .ab1 -> .fasta (Q>=20 kırpma ile)
 sanger-cli convert ab12fasta -d ./ornekler --min-q 20
+
+# .ab1 -> .fasta (Mott kalite kırpması ve otomatik primer/adaptör kırpması ile)
+sanger-cli convert ab12fasta -d ./ornekler --trim-method mott --trim-primers
 
 # Belirli .ab1 dosyalarını .fastq formatına dönüştür
 sanger-cli convert ab12fastq ornek1.ab1 ornek2.ab1
@@ -196,6 +205,46 @@ sanger-cli blast -d ./ornekler --provider unite --db-path /veri/unite_its.fasta 
 
 # EzBioCloud 16S rRNA (API anahtarı veya yerel FASTA ile)
 sanger-cli blast -d ./ornekler --provider ezbiocloud --api-key "$EZBIOCLOUD_API_KEY" -o ezbio.xlsx
+```
+
+### 5. F+R Konsensüs Birleştirme (`assemble`)
+
+```bash
+# Bir klasördeki tüm İleri (F) ve Geri (R) okumaları otomatik eşleştir ve birleştir
+sanger-cli assemble -d ./samples --min-overlap 20 --min-identity 0.75
+
+# Belirli bir F+R çiftini birleştir ve konsensüs çıktılarını özel klasöre yaz
+sanger-cli assemble sample_27F.ab1 sample_1492R.ab1 -o ./consensus
+```
+
+### 6. Referans Diziye Hizalama & SNP/Indel Çağırma (`variant`)
+
+```bash
+# Bir okumayı referans FASTA'ya hizala ve tüm rapor formatlarını (VCF, TSV, JSON) üret
+sanger-cli variant sample.ab1 -r reference.fasta --format all
+
+# Klasördeki tüm örneklerde toplu varyant çağırma ve VCF çıktısı
+sanger-cli variant -d ./samples -r ref.fasta --format vcf -o ./variants
+```
+
+### 7. Etkileşimli Çevrimdışı HTML/SVG Raporu (`report`)
+
+```bash
+# Etkileşimli, çevrimdışı 96-kuyucuklu plaka + kromatogram HTML/SVG raporu oluştur
+sanger-cli report -d ./samples -o sanger_report.html --max-traces 96
+```
+
+### 8. Tek Komutla Çakışmasız Güncelleme (`update`)
+
+```bash
+# GitHub üzerinde daha yeni bir sürüm olup olmadığını kontrol et
+sanger-cli update --check
+
+# sanger-cli'ı bağımlılık çakışması olmadan en son sürüme güncelle
+sanger-cli update
+
+# Yalnızca saf Python güncellemesi yap (Rust/maturin derlemesini atla)
+sanger-cli update --pure-python
 ```
 
 ---
