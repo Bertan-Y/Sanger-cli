@@ -14,15 +14,24 @@ DEFAULT_LANG = "tr"
 _current_lang: str | None = None
 
 
-def get_config_path() -> Path:
-    """Return the path to the user config.json file."""
+def get_config_dir() -> Path:
+    """Return the directory where user configuration is stored."""
     custom_dir = os.environ.get("SANGER_CLI_CONFIG_DIR", "").strip()
     if custom_dir:
-        return Path(custom_dir) / "config.json"
+        return Path(custom_dir)
     xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if xdg_home:
-        return Path(xdg_home) / "sanger-cli" / "config.json"
-    return Path.home() / ".config" / "sanger-cli" / "config.json"
+        return Path(xdg_home) / "sanger-cli"
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata) / "sanger-cli"
+    return Path.home() / ".config" / "sanger-cli"
+
+
+def get_config_path() -> Path:
+    """Return the path to the user config.json file."""
+    return get_config_dir() / "config.json"
 
 
 def load_config() -> dict[str, Any]:

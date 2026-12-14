@@ -53,6 +53,18 @@ from .qc import (
 from .recall import RecallParams, recall_ab1
 
 
+def _configure_windows_console() -> None:
+    """Configure UTF-8 stdout/stderr on Windows to avoid UnicodeEncodeError."""
+    if sys.platform != "win32" and os.name != "nt":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def parse_multi_selection(
     expr: str,
     total_count: int,
@@ -1112,7 +1124,10 @@ def _menu_folder_explorer(work_dir: Path) -> Path:
         elif lower.startswith("d") and len(lower) > 1 and lower[1:].isdigit():
             target = _parse_subdir_token(lower, subdirs)
             if target is not None and target.is_dir():
-                current_dir = target.resolve()
+                try:
+                    current_dir = target.resolve()
+                except OSError:
+                    print(t("nav.explorer.perm_error", path=target))
             else:
                 print(t("nav.explorer.invalid_subdir"))
         elif choice == "2" or choice == "..":
@@ -1718,6 +1733,7 @@ def _cmd_blast(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_windows_console()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
     pre_parser = argparse.ArgumentParser(add_help=False)

@@ -58,6 +58,30 @@ chmod +x install_mac.sh
 source ~/.zshrc
 ```
 
+### Windows
+
+#### One-Click / PowerShell Installer (`install_windows.bat` / `install_windows.ps1`)
+
+1. Ensure Python 3.9+ is installed from [python.org/downloads/windows](https://www.python.org/downloads/windows/) (check **"Add Python to PATH"** during setup).
+2. Double-click **`install_windows.bat`** in the repository root, or run the PowerShell installer directly:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install_windows.ps1
+```
+
+The installer creates an isolated virtual environment at `%LOCALAPPDATA%\sanger-cli-venv`, creates `sanger-cli.cmd` and `sangercli.cmd` launchers in `%LOCALAPPDATA%\sanger-cli\bin`, and adds that folder to your User `PATH`. Reopen PowerShell/CMD afterward and run `sanger-cli --help`.
+
+#### Windows (`pip install -e .` in a Virtual Environment)
+
+```powershell
+git clone https://github.com/bertanyurteri/sanger-cli.git
+cd sanger-cli
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -e .
+```
+
 ---
 
 ## Quick Start — Interactive Mode
@@ -167,10 +191,14 @@ sanger-cli blast -d ./samples --provider ezbiocloud --api-key "$EZBIOCLOUD_API_K
 Persistent user settings (language, custom BLAST databases, saved local DB paths, API keys, and BLAST contact email) are stored in:
 
 ```text
+# Linux / macOS:
 ~/.config/sanger-cli/config.json
+
+# Windows:
+%APPDATA%\sanger-cli\config.json
 ```
 
-*(Respects `XDG_CONFIG_HOME` when set.)*
+*(Respects `SANGER_CLI_CONFIG_DIR` or `XDG_CONFIG_HOME` when set; falls back to `%USERPROFILE%\.config\sanger-cli\config.json` if `APPDATA` is unset.)*
 
 | Environment Variable | Purpose |
 | :--- | :--- |

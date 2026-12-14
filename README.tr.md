@@ -58,6 +58,30 @@ chmod +x install_mac.sh
 source ~/.zshrc
 ```
 
+### Windows
+
+#### Çift Tıkla / PowerShell Kurulumu (`install_windows.bat` / `install_windows.ps1`)
+
+1. [python.org/downloads/windows](https://www.python.org/downloads/windows/) adresinden Python 3.9+ kurulu olduğundan emin olun (kurulum sırasında **"Add Python to PATH"** seçeneğini işaretleyin).
+2. Depo kök dizinindeki **`install_windows.bat`** dosyasına çift tıklayın veya PowerShell üzerinden doğrudan çalıştırın:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install_windows.ps1
+```
+
+Kurucu, `%LOCALAPPDATA%\sanger-cli-venv` altında izole bir sanal ortam oluşturur, `%LOCALAPPDATA%\sanger-cli\bin` dizinine `sanger-cli.cmd` ve `sangercli.cmd` başlatıcılarını yazar ve bu dizini Kullanıcı `PATH` değişkenine ekler. İşlem sonrası PowerShell/CMD penceresini yeniden açıp `sanger-cli --help` komutunu çalıştırabilirsiniz.
+
+#### Windows (Sanal Ortamda `pip install -e .`)
+
+```powershell
+git clone https://github.com/bertanyurteri/sanger-cli.git
+cd sanger-cli
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -e .
+```
+
 ---
 
 ## Hızlı Başlangıç — Etkileşimli Mod
@@ -167,10 +191,14 @@ sanger-cli blast -d ./ornekler --provider ezbiocloud --api-key "$EZBIOCLOUD_API_
 Kalıcı kullanıcı ayarları (dil seçimi, özel BLAST veritabanları, kayıtlı yerel DB yolları, API anahtarları ve BLAST iletişim e-posta adresi) aşağıdaki dosyada saklanır:
 
 ```text
+# Linux / macOS:
 ~/.config/sanger-cli/config.json
+
+# Windows:
+%APPDATA%\sanger-cli\config.json
 ```
 
-*(Tanımlıysa `XDG_CONFIG_HOME` dizinine uyar.)*
+*(Tanımlıysa `SANGER_CLI_CONFIG_DIR` veya `XDG_CONFIG_HOME` dizinine uyar; `APPDATA` tanımlı değilse `%USERPROFILE%\.config\sanger-cli\config.json` kullanılır.)*
 
 | Ortam Değişkeni | Açıklama |
 | :--- | :--- |
