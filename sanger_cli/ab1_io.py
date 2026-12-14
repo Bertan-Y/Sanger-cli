@@ -7,9 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from Bio import SeqIO
-from Bio.Seq import Seq
-from Bio.SeqRecord import SeqRecord
+from . import _backend
 
 # ABIF binary constants
 ABIF_MAGIC = b"ABIF"
@@ -176,8 +174,36 @@ def _parse_directory(raw_bytes: bytes) -> Tuple[int, List[DirEntry]]:
 
 
 def read_ab1(ab1_path: Union[str, Path]) -> AbifRecord:
-    """Read an .ab1 file using struct ABIF parsing and return an AbifRecord."""
+    """Read an .ab1 file via Rust core (when active) or pure Python struct ABIF parsing."""
     path = Path(ab1_path)
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "read_ab1_py"):
+        data = core.read_ab1_py(str(path))
+        return AbifRecord(
+            path=path,
+            sample_id=str(data["sample_id"]),
+            version=int(data["version"]),
+            fwo=str(data["fwo"]),
+            sequence=str(data["sequence"]),
+            qualities=[int(x) for x in data["qualities"]],
+            peak_locations=[int(x) for x in data["peak_locations"]],
+            traces={str(k): [int(x) for x in v] for k, v in data["traces"].items()},
+            raw_traces=[[int(x) for x in ch] for ch in data["raw_traces"]],
+            p1am=[int(x) for x in data["p1am"]],
+            p2am=[int(x) for x in data["p2am"]],
+            p2ba=str(data["p2ba"]),
+            p1rl=[int(x) for x in data["p1rl"]],
+            p1wd=[int(x) for x in data["p1wd"]],
+            p2rl=[int(x) for x in data["p2rl"]],
+            spac1=float(data["spac1"]),
+            spac3=float(data["spac3"]),
+            sn_ratio=tuple(int(x) for x in data["sn_ratio"]),
+            noise=tuple(float(x) for x in data["nois1"]),
+            b1pt=int(data["b1pt"]),
+            aspt=int(data["aspt"]),
+            tags={},
+        )
+
     raw_bytes = path.read_bytes()
     version, entries = _parse_directory(raw_bytes)
 
@@ -382,6 +408,112 @@ def write_updated_ab1(
     return dst
 
 
+DEFAULT_BARCODE_PRIMERS: Tuple[Tuple[str, str], ...] = (
+    ("27F", "AGAGTTTGATCMTGGCTCAG"),
+    ("1492R", "TACGGYTACCTTGTTACGACTT"),
+    ("ITS1", "TCCGTAGGTGAACCTGCGG"),
+    ("ITS4", "TCCTCCGCTTATTGATATGC"),
+    ("M13F", "TGTAAAACGACGGCCAGT"),
+    ("M13R", "CAGGAAACAGCTATGACC"),
+    ("COI-LCO1490", "GGTCAACAAATCATAAAGATATTGG"),
+    ("COI-HCO2198", "TAAACTTCAGGGTGACCAAAAAATCA"),
+)
+
+_IUPAC_COMPLEMENT = {
+    "A": "T", "T": "A", "U": "A", "C": "G", "G": "C",
+    "R": "Y", "Y": "R", "S": "S", "W": "W", "K": "M", "M": "K",
+    "B": "V", "V": "B", "D": "H", "H": "D", "N": "N",
+}
+
+_IUPAC_MASKS = {
+    "A": 0b0001, "C": 0b0010, "G": 0b0100, "T": 0b1000, "U": 0b1000,
+    "R": 0b0101, "Y": 0b1010, "S": 0b0110, "W": 0b1001, "K": 0b1100,
+    "M": 0b0011, "B": 0b1110, "D": 0b1101, "H": 0b1011, "V": 0b0111,
+    "N": 0b1111,
+}
+
+
+def parse_fasta(text: str) -> List[Tuple[str, str, str]]:
+    """Parse single or multi-FASTA text into ``[(id, description, sequence)]``."""
+    records: List[Tuple[str, str, str]] = []
+    cur_id: Optional[str] = None
+    cur_desc = ""
+    seq_parts: List[str] = []
+
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(">"):
+            if cur_id is not None:
+                records.append((cur_id, cur_desc, "".join(seq_parts)))
+            header = s[1:].strip()
+            cur_id = header.split(None, 1)[0] if header else ""
+            cur_desc = header
+            seq_parts = []
+        elif cur_id is not None:
+            seq_parts.append(s)
+
+    if cur_id is not None:
+        records.append((cur_id, cur_desc, "".join(seq_parts)))
+    return records
+
+
+def parse_fastq(text: str) -> List[Tuple[str, str, List[int]]]:
+    """Parse FASTQ text into ``[(id, sequence, qualities)]``."""
+    records: List[Tuple[str, str, List[int]]] = []
+    lines = text.splitlines()
+    idx = 0
+    n = len(lines)
+
+    while idx < n:
+        header_line = lines[idx].strip()
+        idx += 1
+        if not header_line or not header_line.startswith("@"):
+            continue
+        header = header_line[1:].strip()
+        rec_id = header.split(None, 1)[0] if header else ""
+
+        seq_parts: List[str] = []
+        while idx < n:
+            line = lines[idx].strip()
+            idx += 1
+            if line.startswith("+"):
+                break
+            seq_parts.append(line)
+        seq = "".join(seq_parts)
+
+        qual_parts: List[str] = []
+        qual_len = 0
+        while idx < n and qual_len < len(seq):
+            qline = lines[idx].strip()
+            idx += 1
+            qual_parts.append(qline)
+            qual_len += len(qline)
+        qual_str = "".join(qual_parts)[: len(seq)]
+        quals = [max(0, ord(ch) - 33) for ch in qual_str]
+        records.append((rec_id, seq, quals))
+
+    return records
+
+
+def format_fasta(seq_id: str, seq: str, width: int = 60) -> str:
+    """Format a FASTA record with standard line wrapping."""
+    if not seq:
+        return f">{seq_id}\n\n"
+    wrapped = "\n".join(seq[i : i + width] for i in range(0, len(seq), width))
+    return f">{seq_id}\n{wrapped}\n"
+
+
+def format_fastq(seq_id: str, seq: str, quals: Sequence[int]) -> str:
+    """Format a FASTQ record with Phred+33 quality scores."""
+    q_chars = "".join(
+        chr(max(0, min(93, int(quals[i] if i < len(quals) else 2))) + 33)
+        for i in range(len(seq))
+    )
+    return f"@{seq_id}\n{seq}\n+\n{q_chars}\n"
+
+
 def _trim_by_quality(seq: str, quals: List[int], min_q: int) -> Tuple[str, List[int]]:
     """Trim leading and trailing bases with quality < min_q."""
     if min_q <= 0 or not seq or not quals or len(seq) != len(quals):
@@ -396,59 +528,182 @@ def _trim_by_quality(seq: str, quals: List[int], min_q: int) -> Tuple[str, List[
     return seq[start:end], quals[start:end]
 
 
+def mott_trim(
+    seq: str,
+    quals: Sequence[int],
+    cutoff: float = 0.05,
+) -> Tuple[str, List[int]]:
+    """Modified Mott quality trimming (routes to Rust core when active)."""
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "mott_trim_py"):
+        ts, tq = core.mott_trim_py(seq, [int(q) for q in quals], float(cutoff))
+        return str(ts), [int(q) for q in tq]
+
+    n = min(len(seq), len(quals))
+    if n == 0:
+        return "", []
+
+    best_sum = 0.0
+    best_start = 0
+    best_end = 0
+    cur_sum = 0.0
+    cur_start = 0
+
+    for i in range(n):
+        p_err = 10.0 ** (-float(quals[i]) / 10.0)
+        cur_sum += cutoff - p_err
+        if cur_sum <= 0.0:
+            cur_sum = 0.0
+            cur_start = i + 1
+        elif cur_sum > best_sum:
+            best_sum = cur_sum
+            best_start = cur_start
+            best_end = i + 1
+
+    if best_sum <= 0.0 or best_start >= best_end:
+        return "", []
+    return seq[best_start:best_end], [int(q) for q in quals[best_start:best_end]]
+
+
+def _revcomp(seq: str) -> str:
+    return "".join(_IUPAC_COMPLEMENT.get(ch.upper(), "N") for ch in reversed(seq))
+
+
+def _count_iupac_mismatches(window: str, primer: str) -> int:
+    mm = 0
+    for s_ch, p_ch in zip(window, primer):
+        sm = _IUPAC_MASKS.get(s_ch.upper(), 0)
+        pm = _IUPAC_MASKS.get(p_ch.upper(), 0)
+        if (sm & pm) == 0:
+            mm += 1
+    return mm
+
+
+def trim_primers(
+    seq: str,
+    quals: Sequence[int],
+    primers: Optional[Sequence[Tuple[str, str]]] = None,
+    max_mismatches: int = 2,
+) -> Tuple[str, List[int]]:
+    """Automatically trim common Sanger barcode primers from 5' and 3' ends."""
+    if primers is None:
+        core = _backend.get_core_module()
+        if core is not None and hasattr(core, "trim_primers_py"):
+            ts, tq = core.trim_primers_py(seq, [int(q) for q in quals], int(max_mismatches))
+            return str(ts), [int(q) for q in tq]
+
+    n = len(seq)
+    if n == 0:
+        return "", []
+
+    primer_list = primers if primers is not None else DEFAULT_BARCODE_PRIMERS
+    start = 0
+    end = n
+
+    best_5p_end = 0
+    best_5p_mm = max_mismatches + 1
+    for _name, p in primer_list:
+        plen = len(p)
+        if plen == 0 or plen > n:
+            continue
+        max_off = min(15, n - plen)
+        for off in range(max_off + 1):
+            mm = _count_iupac_mismatches(seq[off : off + plen], p)
+            if mm <= max_mismatches and (mm < best_5p_mm or (mm == best_5p_mm and off + plen > best_5p_end)):
+                best_5p_mm = mm
+                best_5p_end = off + plen
+    if best_5p_mm <= max_mismatches:
+        start = best_5p_end
+
+    best_3p_start = end
+    best_3p_mm = max_mismatches + 1
+    for _name, p in primer_list:
+        rc = _revcomp(p)
+        rlen = len(rc)
+        if rlen == 0 or rlen > (end - start):
+            continue
+        min_pos = max(start, end - rlen - 15)
+        max_pos = end - rlen
+        for pos in range(min_pos, max_pos + 1):
+            mm = _count_iupac_mismatches(seq[pos : pos + rlen], rc)
+            if mm <= max_mismatches and (mm < best_3p_mm or (mm == best_3p_mm and pos < best_3p_start)):
+                best_3p_mm = mm
+                best_3p_start = pos
+    if best_3p_mm <= max_mismatches and best_3p_start >= start:
+        end = best_3p_start
+
+    q_list = [int(q) for q in quals]
+    trimmed_q = q_list[start:end] if len(q_list) >= end else []
+    return seq[start:end], trimmed_q
+
+
+def _apply_trimming(
+    seq: str,
+    quals: List[int],
+    min_q: int,
+    trim_method: str,
+    do_trim_primers: bool,
+) -> Tuple[str, List[int]]:
+    if len(quals) < len(seq):
+        quals = quals + [2] * (len(seq) - len(quals))
+    elif len(quals) > len(seq):
+        quals = quals[: len(seq)]
+
+    if do_trim_primers:
+        seq, quals = trim_primers(seq, quals)
+
+    method = (trim_method or "none").lower()
+    if method == "mott":
+        seq, quals = mott_trim(seq, quals, cutoff=0.05)
+    elif method == "edge" and min_q > 0 and quals:
+        seq, quals = _trim_by_quality(seq, quals, min_q)
+    return seq, quals
+
+
 def ab1_to_fasta(
     ab1_path: Union[str, Path],
     out_path: Optional[Union[str, Path]] = None,
     min_q: int = 0,
+    trim_method: str = "edge",
+    trim_primers: bool = False,
 ) -> Path:
-    """Convert a single .ab1 file to FASTA, optionally trimming ends with Q < min_q.
-
-    When ``out_path`` is not provided, writes ``<stem>.fasta`` into a ``fasta/``
-    subfolder inside the input file's directory.
-    """
+    """Convert a single .ab1 file to FASTA, optionally trimming ends or primers."""
     src = Path(ab1_path)
     dst = Path(out_path) if out_path else src.parent / "fasta" / f"{src.stem}.fasta"
 
-    rec = SeqIO.read(str(src), "abi")
-    seq_str = str(rec.seq)
-    quals = list(rec.letter_annotations.get("phred_quality", []))
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "ab1_to_fasta_py"):
+        core.ab1_to_fasta_py(str(src), str(dst), int(min_q), trim_method, bool(trim_primers))
+        return dst
 
-    if min_q > 0 and quals:
-        seq_str, _ = _trim_by_quality(seq_str, quals, min_q)
-
-    out_rec = SeqRecord(Seq(seq_str), id=rec.id or src.stem, description="")
+    rec = read_ab1(src)
+    seq_str, _ = _apply_trimming(rec.sequence, list(rec.qualities), min_q, trim_method, trim_primers)
+    header = rec.sample_id or src.stem
     dst.parent.mkdir(parents=True, exist_ok=True)
-    SeqIO.write(out_rec, str(dst), "fasta")
+    dst.write_text(format_fasta(header, seq_str), encoding="utf-8")
     return dst
 
 
 def ab1_to_fastq(
     ab1_path: Union[str, Path],
     out_path: Optional[Union[str, Path]] = None,
+    trim_method: str = "none",
+    trim_primers: bool = False,
 ) -> Path:
-    """Convert a single .ab1 file to FASTQ with real Phred+33 scores from PCON.
-
-    When ``out_path`` is not provided, writes ``<stem>.fastq`` into a ``fastq/``
-    subfolder inside the input file's directory.
-    """
+    """Convert a single .ab1 file to FASTQ with real Phred+33 scores from PCON."""
     src = Path(ab1_path)
     dst = Path(out_path) if out_path else src.parent / "fastq" / f"{src.stem}.fastq"
 
-    rec = SeqIO.read(str(src), "abi")
-    seq_str = str(rec.seq)
-    quals = list(rec.letter_annotations.get("phred_quality", []))
-    if len(quals) != len(seq_str):
-        abif = read_ab1(src)
-        quals = abif.qualities[: len(seq_str)]
-        if len(quals) < len(seq_str):
-            quals.extend([2] * (len(seq_str) - len(quals)))
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "ab1_to_fastq_py"):
+        core.ab1_to_fastq_py(str(src), str(dst), trim_method, bool(trim_primers))
+        return dst
 
-    quals = [max(0, min(93, int(q))) for q in quals]
-    qual_str = "".join(chr(q + 33) for q in quals)
-    header = rec.id or src.stem
-
+    rec = read_ab1(src)
+    seq_str, quals = _apply_trimming(rec.sequence, list(rec.qualities), 20, trim_method, trim_primers)
+    header = rec.sample_id or src.stem
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(f"@{header}\n{seq_str}\n+\n{qual_str}\n", encoding="utf-8")
+    dst.write_text(format_fastq(header, seq_str, quals), encoding="utf-8")
     return dst
 
 
@@ -457,30 +712,28 @@ def fasta_to_fastq(
     out_path: Optional[Union[str, Path]] = None,
     default_q: int = 40,
 ) -> Path:
-    """Convert single or multi-FASTA to FASTQ with Phred+33 chr(default_q + 33).
-
-    When ``out_path`` is not provided, writes ``<stem>.fastq`` into a ``fastq/``
-    subfolder. If ``fasta_path`` resides inside a folder named ``fasta``,
-    ``fastq/`` is created as a sibling folder in its parent directory.
-    """
+    """Convert single or multi-FASTA to FASTQ with Phred+33 chr(default_q + 33)."""
     src = Path(fasta_path)
     if out_path:
         dst = Path(out_path)
     else:
         base_dir = src.parent.parent if src.parent.name == "fasta" else src.parent
         dst = base_dir / "fastq" / f"{src.stem}.fastq"
-    q_val = max(0, min(93, int(default_q)))
-    q_char = chr(q_val + 33)
 
-    lines: List[str] = []
-    for rec in SeqIO.parse(str(src), "fasta"):
-        seq_str = str(rec.seq)
-        header = rec.description if rec.description else rec.id
-        qual_str = q_char * len(seq_str)
-        lines.append(f"@{header}\n{seq_str}\n+\n{qual_str}\n")
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "fasta_to_fastq_py"):
+        core.fasta_to_fastq_py(str(src), str(dst), int(max(0, min(93, int(default_q)))))
+        return dst
+
+    q_val = max(0, min(93, int(default_q)))
+    records = parse_fasta(src.read_text(encoding="utf-8"))
+    chunks: List[str] = []
+    for rec_id, desc, seq_str in records:
+        header = desc if desc else rec_id
+        chunks.append(format_fastq(header, seq_str, [q_val] * len(seq_str)))
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text("".join(lines), encoding="utf-8")
+    dst.write_text("".join(chunks), encoding="utf-8")
     return dst
 
 
@@ -501,13 +754,36 @@ def batch_ab1_to_fasta(
     out_dir: Optional[Union[str, Path]] = None,
     min_q: int = 0,
     exclude_recalled: bool = False,
+    trim_method: str = "edge",
+    trim_primers: bool = False,
 ) -> List[Path]:
     """Convert all .ab1 files in a folder to .fasta (defaulting to ``folder/fasta/``)."""
     target_dir = Path(out_dir) if out_dir else Path(folder) / "fasta"
+    files = _list_files(folder, (".ab1",), exclude_recalled=exclude_recalled)
+    out_paths = [target_dir / f"{ab1.stem}.fasta" for ab1 in files]
+
+    core = _backend.get_core_module()
+    if (
+        core is not None
+        and hasattr(core, "batch_ab1_to_fasta_py")
+        and trim_method == "edge"
+        and not trim_primers
+        and files
+    ):
+        core.batch_ab1_to_fasta_py([str(p) for p in files], [str(p) for p in out_paths], int(min_q))
+        return out_paths
+
     outputs: List[Path] = []
-    for ab1 in _list_files(folder, (".ab1",), exclude_recalled=exclude_recalled):
-        out_path = target_dir / f"{ab1.stem}.fasta"
-        outputs.append(ab1_to_fasta(ab1, out_path=out_path, min_q=min_q))
+    for ab1, out_path in zip(files, out_paths):
+        outputs.append(
+            ab1_to_fasta(
+                ab1,
+                out_path=out_path,
+                min_q=min_q,
+                trim_method=trim_method,
+                trim_primers=trim_primers,
+            )
+        )
     return outputs
 
 
@@ -515,13 +791,35 @@ def batch_ab1_to_fastq(
     folder: Union[str, Path],
     out_dir: Optional[Union[str, Path]] = None,
     exclude_recalled: bool = False,
+    trim_method: str = "none",
+    trim_primers: bool = False,
 ) -> List[Path]:
     """Convert all .ab1 files in a folder to .fastq (defaulting to ``folder/fastq/``)."""
     target_dir = Path(out_dir) if out_dir else Path(folder) / "fastq"
+    files = _list_files(folder, (".ab1",), exclude_recalled=exclude_recalled)
+    out_paths = [target_dir / f"{ab1.stem}.fastq" for ab1 in files]
+
+    core = _backend.get_core_module()
+    if (
+        core is not None
+        and hasattr(core, "batch_ab1_to_fastq_py")
+        and trim_method == "none"
+        and not trim_primers
+        and files
+    ):
+        core.batch_ab1_to_fastq_py([str(p) for p in files], [str(p) for p in out_paths])
+        return out_paths
+
     outputs: List[Path] = []
-    for ab1 in _list_files(folder, (".ab1",), exclude_recalled=exclude_recalled):
-        out_path = target_dir / f"{ab1.stem}.fastq"
-        outputs.append(ab1_to_fastq(ab1, out_path=out_path))
+    for ab1, out_path in zip(files, out_paths):
+        outputs.append(
+            ab1_to_fastq(
+                ab1,
+                out_path=out_path,
+                trim_method=trim_method,
+                trim_primers=trim_primers,
+            )
+        )
     return outputs
 
 

@@ -1,6 +1,10 @@
 //! PyO3 Python bindings for `sanger-core`.
 
+use std::path::{Path, PathBuf};
+
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
 
 /// Returns the `sanger-core` crate version string.
 #[pyfunction]
@@ -20,11 +24,223 @@ fn backend_info() -> &'static str {
     concat!("rust (sanger-core ", env!("CARGO_PKG_VERSION"), ")")
 }
 
+/// Read an `.ab1` file in full mode and return a Python dict of fields.
+#[pyfunction]
+fn read_ab1_py(py: Python<'_>, path: &str) -> PyResult<PyObject> {
+    let p = PathBuf::from(path);
+    let rec = py
+        .allow_threads(|| sanger_core::abif::read_abif_full(&p))
+        .map_err(PyValueError::new_err)?;
+
+    let d = PyDict::new(py);
+    d.set_item("sample_id", rec.sample_id)?;
+    d.set_item("version", rec.version)?;
+    d.set_item("fwo", rec.fwo)?;
+    d.set_item("sequence", rec.sequence)?;
+    d.set_item(
+        "qualities",
+        rec.qualities.iter().map(|&q| q as i32).collect::<Vec<i32>>(),
+    )?;
+    d.set_item("peak_locations", rec.peak_locations)?;
+
+    let traces_dict = PyDict::new(py);
+    for (k, v) in rec.traces {
+        traces_dict.set_item(k, v)?;
+    }
+    d.set_item("traces", traces_dict)?;
+    d.set_item("raw_traces", rec.raw_traces.to_vec())?;
+    d.set_item("p1am", rec.p1am)?;
+    d.set_item("p2am", rec.p2am)?;
+    d.set_item("p2ba", rec.p2ba)?;
+    d.set_item("p1rl", rec.p1rl)?;
+    d.set_item("p1wd", rec.p1wd)?;
+    d.set_item("p2rl", rec.p2rl)?;
+    d.set_item("spac1", rec.spac1)?;
+    d.set_item("spac3", rec.spac3)?;
+    d.set_item("sn_ratio", rec.sn_ratio)?;
+    d.set_item("nois1", rec.noise)?;
+    d.set_item("b1pt", rec.b1pt)?;
+    d.set_item("aspt", rec.aspt)?;
+    d.set_item("is_recalled", rec.is_recalled)?;
+    Ok(d.into())
+}
+
+/// Convert a single `.ab1` file to FASTA.
+#[pyfunction]
+#[pyo3(signature = (src, dst, min_q=0, trim_method="edge", trim_primers=false))]
+fn ab1_to_fasta_py(
+    py: Python<'_>,
+    src: &str,
+    dst: &str,
+    min_q: u8,
+    trim_method: &str,
+    trim_primers: bool,
+) -> PyResult<String> {
+    let s = PathBuf::from(src);
+    let d = PathBuf::from(dst);
+    let method = trim_method.to_string();
+    let out = py
+        .allow_threads(|| sanger_core::fastx::ab1_to_fasta(&s, &d, min_q, &method, trim_primers))
+        .map_err(PyValueError::new_err)?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
+/// Convert a single `.ab1` file to FASTQ.
+#[pyfunction]
+#[pyo3(signature = (src, dst, trim_method="none", trim_primers=false))]
+fn ab1_to_fastq_py(
+    py: Python<'_>,
+    src: &str,
+    dst: &str,
+    trim_method: &str,
+    trim_primers: bool,
+) -> PyResult<String> {
+    let s = PathBuf::from(src);
+    let d = PathBuf::from(dst);
+    let method = trim_method.to_string();
+    let out = py
+        .allow_threads(|| sanger_core::fastx::ab1_to_fastq(&s, &d, &method, trim_primers))
+        .map_err(PyValueError::new_err)?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
+/// Convert a single/multi FASTA file to FASTQ.
+#[pyfunction]
+#[pyo3(signature = (src, dst, default_q=40))]
+fn fasta_to_fastq_py(py: Python<'_>, src: &str, dst: &str, default_q: u8) -> PyResult<String> {
+    let s = PathBuf::from(src);
+    let d = PathBuf::from(dst);
+    let out = py
+        .allow_threads(|| sanger_core::fastx::fasta_to_fastq(&s, &d, default_q))
+        .map_err(PyValueError::new_err)?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
+/// Convert multiple `.ab1` files to `.fastq` in parallel using `rayon`.
+#[pyfunction]
+fn batch_ab1_to_fastq_py(
+    py: Python<'_>,
+    srcs: Vec<String>,
+    dsts: Vec<String>,
+) -> PyResult<Vec<String>> {
+    let s_paths: Vec<PathBuf> = srcs.into_iter().map(PathBuf::from).collect();
+    let d_paths: Vec<PathBuf> = dsts.into_iter().map(PathBuf::from).collect();
+    let outs = py
+        .allow_threads(|| sanger_core::fastx::batch_ab1_to_fastq(&s_paths, &d_paths))
+        .map_err(PyValueError::new_err)?;
+    Ok(outs
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// Convert multiple `.ab1` files to `.fasta` in parallel using `rayon`.
+#[pyfunction]
+#[pyo3(signature = (srcs, dsts, min_q=0))]
+fn batch_ab1_to_fasta_py(
+    py: Python<'_>,
+    srcs: Vec<String>,
+    dsts: Vec<String>,
+    min_q: u8,
+) -> PyResult<Vec<String>> {
+    let s_paths: Vec<PathBuf> = srcs.into_iter().map(PathBuf::from).collect();
+    let d_paths: Vec<PathBuf> = dsts.into_iter().map(PathBuf::from).collect();
+    let outs = py
+        .allow_threads(|| sanger_core::fastx::batch_ab1_to_fasta(&s_paths, &d_paths, min_q))
+        .map_err(PyValueError::new_err)?;
+    Ok(outs
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// Modified Mott quality trimming.
+#[pyfunction]
+#[pyo3(signature = (seq, quals, cutoff=0.05))]
+fn mott_trim_py(seq: &str, quals: Vec<u8>, cutoff: f64) -> (String, Vec<u8>) {
+    sanger_core::trim::mott_trim(seq, &quals, cutoff)
+}
+
+/// Automatic Sanger barcode primer trimming on 5' and 3' ends.
+#[pyfunction]
+#[pyo3(signature = (seq, quals, max_mismatches=2))]
+fn trim_primers_py(seq: &str, quals: Vec<u8>, max_mismatches: usize) -> (String, Vec<u8>) {
+    sanger_core::trim::trim_primers(seq, &quals, None, max_mismatches)
+}
+
+/// Compute CRL20 metric (exact 1:1 parity with Python).
+#[pyfunction]
+#[pyo3(signature = (quals, window=20, min_avg_q=20.0))]
+fn compute_crl20_py(quals: Vec<u8>, window: usize, min_avg_q: f64) -> usize {
+    sanger_core::qc::compute_crl20(&quals, window, min_avg_q)
+}
+
+/// Evaluate QC for multiple `.ab1`/`.fastq` files in parallel using `rayon`.
+#[pyfunction]
+#[pyo3(signature = (paths, min_len=500, min_mean_qv=20.0, min_q20_pct=50.0, min_crl20=200))]
+fn analyze_files_qc_py(
+    py: Python<'_>,
+    paths: Vec<String>,
+    min_len: usize,
+    min_mean_qv: f64,
+    min_q20_pct: f64,
+    min_crl20: usize,
+) -> PyResult<PyObject> {
+    let path_bufs: Vec<PathBuf> = paths.iter().map(|s| Path::new(s).to_path_buf()).collect();
+    let metrics = py
+        .allow_threads(|| {
+            sanger_core::qc::analyze_files_parallel(
+                &path_bufs,
+                min_len,
+                min_mean_qv,
+                min_q20_pct,
+                min_crl20,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+
+    let out = PyList::empty(py);
+    for m in metrics {
+        let d = PyDict::new(py);
+        d.set_item("filename", m.filename)?;
+        d.set_item("sample_id", m.sample_id)?;
+        d.set_item("path", m.path.to_string_lossy().into_owned())?;
+        d.set_item("is_recalled", m.is_recalled)?;
+        d.set_item("length", m.length)?;
+        d.set_item("mean_qv", m.mean_qv)?;
+        d.set_item("median_qv", m.median_qv)?;
+        d.set_item("q20_bp", m.q20_bp)?;
+        d.set_item("q20_pct", m.q20_pct)?;
+        d.set_item("q30_bp", m.q30_bp)?;
+        d.set_item("q30_pct", m.q30_pct)?;
+        d.set_item("crl20", m.crl20)?;
+        d.set_item("gc_pct", m.gc_pct)?;
+        d.set_item("n_count", m.n_count)?;
+        d.set_item("clean_peak_pct", m.clean_peak_pct)?;
+        d.set_item("spac", m.spac)?;
+        d.set_item("sn_min", m.sn_min)?;
+        d.set_item("passed", m.passed)?;
+        d.set_item("fail_keys", m.fail_keys)?;
+        out.append(d)?;
+    }
+    Ok(out.into())
+}
+
 /// Python extension module `sanger_cli._core`.
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
     m.add_function(wrap_pyfunction!(health_check, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
+    m.add_function(wrap_pyfunction!(read_ab1_py, m)?)?;
+    m.add_function(wrap_pyfunction!(ab1_to_fasta_py, m)?)?;
+    m.add_function(wrap_pyfunction!(ab1_to_fastq_py, m)?)?;
+    m.add_function(wrap_pyfunction!(fasta_to_fastq_py, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_ab1_to_fastq_py, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_ab1_to_fasta_py, m)?)?;
+    m.add_function(wrap_pyfunction!(mott_trim_py, m)?)?;
+    m.add_function(wrap_pyfunction!(trim_primers_py, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_crl20_py, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_files_qc_py, m)?)?;
     Ok(())
 }
