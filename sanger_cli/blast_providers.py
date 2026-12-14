@@ -1,0 +1,1032 @@
+"""Multi-database BLAST providers (NCBI, BOLD, EMBL-EBI, DDBJ, UNITE, SILVA, GTDB, EzBioCloud, custom DBs)."""
+
+from __future__ import annotations
+
+import difflib
+import gzip
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import requests
+
+from .blast_excel import (
+    SUPPORTED_DATABASES,
+    BlastHit,
+    _parse_blast_xml,
+    blast_sequence,
+    parse_species_and_strain,
+)
+from .i18n import load_config, save_config, t
+
+BOLD_API_URL = "https://www.boldsystems.org/index.php/API_Public/sequence"
+EBI_BLAST_BASE_URL = "https://www.ebi.ac.uk/Tools/services/rest/ncbiblast"
+DDBJ_BLAST_URL = "https://blast.ddbj.nig.ac.jp/api/blast"
+EZBIOCLOUD_API_URL = "https://api.ezbiocloud.net/v1/identify"
+
+LOCAL_PROVIDERS = frozenset({"unite", "silva", "gtdb"})
+REMOTE_PROVIDERS = frozenset({"ncbi", "bold", "ebi", "ddbj", "ezbiocloud"})
+
+_COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+_BLAST_DB_EXTS = (".nin", ".nhr", ".nsq", ".nal", ".00.nin", ".ndb")
+_TR_ASCII = str.maketrans("ğĞüÜşŞıİöÖçÇ", "gGuUsSiIoOcC")
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    """Metadata for a supported BLAST/identification provider."""
+
+    key: str
+    default_db: str
+    sub_dbs: Tuple[str, ...]
+    is_local: bool
+    name_key: str
+    desc_key: str
+    is_custom: bool = False
+    display_name: str = ""
+    display_desc: str = ""
+    db_path: str = ""
+    api_url: str = ""
+
+
+PROVIDERS: Tuple[ProviderSpec, ...] = (
+    ProviderSpec(
+        key="ncbi",
+        default_db="nt",
+        sub_dbs=tuple(SUPPORTED_DATABASES.keys()),
+        is_local=False,
+        name_key="blast.prov.ncbi.name",
+        desc_key="blast.prov.ncbi.desc",
+    ),
+    ProviderSpec(
+        key="bold",
+        default_db="COX1",
+        sub_dbs=("COX1", "COX1_SPECIES", "COX1_SPECIES_PUBLIC", "ITS", "RBCL", "MATK"),
+        is_local=False,
+        name_key="blast.prov.bold.name",
+        desc_key="blast.prov.bold.desc",
+    ),
+    ProviderSpec(
+        key="ebi",
+        default_db="ena_sequence",
+        sub_dbs=("ena_sequence", "ena_rRNA", "em_rel_std"),
+        is_local=False,
+        name_key="blast.prov.ebi.name",
+        desc_key="blast.prov.ebi.desc",
+    ),
+    ProviderSpec(
+        key="ddbj",
+        default_db="ddbjall",
+        sub_dbs=("ddbjall", "16S"),
+        is_local=False,
+        name_key="blast.prov.ddbj.name",
+        desc_key="blast.prov.ddbj.desc",
+    ),
+    ProviderSpec(
+        key="unite",
+        default_db="unite_its",
+        sub_dbs=(),
+        is_local=True,
+        name_key="blast.prov.unite.name",
+        desc_key="blast.prov.unite.desc",
+    ),
+    ProviderSpec(
+        key="silva",
+        default_db="silva_rrna",
+        sub_dbs=(),
+        is_local=True,
+        name_key="blast.prov.silva.name",
+        desc_key="blast.prov.silva.desc",
+    ),
+    ProviderSpec(
+        key="gtdb",
+        default_db="gtdb_ssu",
+        sub_dbs=(),
+        is_local=True,
+        name_key="blast.prov.gtdb.name",
+        desc_key="blast.prov.gtdb.desc",
+    ),
+    ProviderSpec(
+        key="ezbiocloud",
+        default_db="16S",
+        sub_dbs=("16S",),
+        is_local=False,
+        name_key="blast.prov.ezbiocloud.name",
+        desc_key="blast.prov.ezbiocloud.desc",
+    ),
+)
+
+PROVIDER_MAP: Dict[str, ProviderSpec] = {spec.key: spec for spec in PROVIDERS}
+PROVIDER_KEYS: Tuple[str, ...] = tuple(spec.key for spec in PROVIDERS)
+
+
+def _slugify_custom_id(name: str, existing_ids: set[str]) -> str:
+    ascii_name = name.translate(_TR_ASCII).lower()
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_name).strip("_") or "db"
+    base = slug if slug.startswith("custom_") else f"custom_{slug}"
+    candidate = base
+    suffix = 2
+    while candidate in existing_ids or candidate in PROVIDER_MAP:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def load_custom_databases() -> List[Dict[str, str]]:
+    """Load user-added custom BLAST databases from config.json."""
+    cfg = load_config()
+    raw = cfg.get("custom_blast_dbs", [])
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        db_id = str(item.get("id", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if not db_id or not name:
+            continue
+        out.append(
+            {
+                "id": db_id,
+                "name": name,
+                "description": str(item.get("description", "")).strip(),
+                "db_path": str(item.get("db_path", "")).strip(),
+                "api_url": str(item.get("api_url", "")).strip(),
+            }
+        )
+    return out
+
+
+def add_custom_database(
+    name: str,
+    description: str = "",
+    db_path: str = "",
+    api_url: str = "",
+) -> Dict[str, str]:
+    """Persist a new custom BLAST database to config.json and return its metadata."""
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Database name cannot be empty.")
+    clean_path = (db_path or "").strip()
+    clean_url = (api_url or "").strip()
+    if not clean_path and not clean_url:
+        raise ValueError("Either db_path or api_url must be provided.")
+
+    existing = load_custom_databases()
+    existing_ids = {d["id"] for d in existing}
+    db_id = _slugify_custom_id(clean_name, existing_ids)
+    entry = {
+        "id": db_id,
+        "name": clean_name,
+        "description": (description or "").strip(),
+        "db_path": clean_path,
+        "api_url": clean_url,
+    }
+    cfg = load_config()
+    cfg["custom_blast_dbs"] = [*existing, entry]
+    save_config(cfg)
+    return entry
+
+
+def remove_custom_database(db_id: str) -> bool:
+    """Remove a saved custom BLAST database by id from config.json."""
+    target = (db_id or "").strip()
+    if not target:
+        return False
+    existing = load_custom_databases()
+    filtered = [d for d in existing if d["id"] != target]
+    if len(filtered) == len(existing):
+        return False
+    cfg = load_config()
+    cfg["custom_blast_dbs"] = filtered
+    save_config(cfg)
+    return True
+
+
+def get_all_providers() -> Tuple[ProviderSpec, ...]:
+    """Return the 8 built-in providers followed by any user-added custom databases."""
+    custom_specs = [
+        ProviderSpec(
+            key=d["id"],
+            default_db=d["id"],
+            sub_dbs=(),
+            is_local=bool(d["db_path"]) and not bool(d["api_url"]),
+            name_key="",
+            desc_key="",
+            is_custom=True,
+            display_name=d["name"],
+            display_desc=d["description"],
+            db_path=d["db_path"],
+            api_url=d["api_url"],
+        )
+        for d in load_custom_databases()
+    ]
+    return (*PROVIDERS, *custom_specs)
+
+
+def get_provider_spec(provider: str) -> Optional[ProviderSpec]:
+    """Look up a built-in or custom ProviderSpec by key."""
+    key = (provider or "").strip().lower()
+    if key in PROVIDER_MAP:
+        return PROVIDER_MAP[key]
+    for spec in get_all_providers():
+        if spec.key.lower() == key:
+            return spec
+    return None
+
+
+def get_provider_label(provider: str) -> str:
+    """Return localized display name for a provider key."""
+    spec = get_provider_spec(provider)
+    if not spec:
+        return provider
+    if spec.is_custom:
+        return spec.display_name or spec.key
+    return t(spec.name_key)
+
+
+def get_provider_description(provider: str) -> str:
+    """Return localized parenthetical description for a provider key."""
+    spec = get_provider_spec(provider)
+    if not spec:
+        return ""
+    if spec.is_custom:
+        if spec.display_desc:
+            return spec.display_desc
+        return t("blast.custom.desc_remote") if spec.api_url and not spec.db_path else t("blast.custom.desc_local")
+    return t(spec.desc_key)
+
+
+def compute_workers(
+    provider: str,
+    num_samples: int,
+    workers: Optional[int] = None,
+) -> int:
+    """Compute concurrent worker count based on provider type and CPU cores."""
+    if num_samples <= 1:
+        return 1
+    if workers is not None and workers > 0:
+        return max(1, min(num_samples, workers))
+    cpu = os.cpu_count() or 2
+    spec = get_provider_spec(provider)
+    if provider in LOCAL_PROVIDERS or (spec is not None and spec.is_local):
+        return min(num_samples, max(1, cpu))
+    return min(num_samples, max(2, min(8, cpu)))
+
+
+def get_saved_db_path(provider: str) -> Optional[str]:
+    """Return saved DB path from env var SANGER_CLI_DB_<PROVIDER> or config.json."""
+    env_val = os.environ.get(f"SANGER_CLI_DB_{provider.upper()}", "").strip()
+    if env_val:
+        return env_val
+    cfg = load_config()
+    paths = cfg.get("blast_db_paths", {})
+    if isinstance(paths, dict):
+        val = str(paths.get(provider, "")).strip()
+        if val:
+            return val
+    return None
+
+
+def save_db_path(provider: str, db_path: str) -> Path:
+    """Persist local DB path for a provider into config.json."""
+    cfg = load_config()
+    paths = cfg.get("blast_db_paths")
+    if not isinstance(paths, dict):
+        paths = {}
+    paths[provider] = str(db_path)
+    cfg["blast_db_paths"] = paths
+    return save_config(cfg)
+
+
+def get_saved_api_key(provider: str = "ezbiocloud") -> Optional[str]:
+    """Return saved API key from env var or config.json."""
+    if provider == "ezbiocloud":
+        env_key = os.environ.get("EZBIOCLOUD_API_KEY", "").strip()
+        if env_key:
+            return env_key
+    env_generic = os.environ.get(f"SANGER_CLI_API_KEY_{provider.upper()}", "").strip()
+    if env_generic:
+        return env_generic
+    cfg = load_config()
+    keys = cfg.get("api_keys", {})
+    if isinstance(keys, dict):
+        val = str(keys.get(provider, "")).strip()
+        if val:
+            return val
+    return None
+
+
+def save_api_key(provider: str, api_key: str) -> Path:
+    """Persist API key for a provider into config.json."""
+    cfg = load_config()
+    keys = cfg.get("api_keys")
+    if not isinstance(keys, dict):
+        keys = {}
+    keys[provider] = api_key.strip()
+    cfg["api_keys"] = keys
+    return save_config(cfg)
+
+
+def _clean_sequence(sequence: str) -> str:
+    clean_seq = re.sub(r"[^ACGTNacgtn]", "", sequence).upper()
+    if len(clean_seq) < 20:
+        raise ValueError("BLAST sorgusu için dizi en az 20 baz uzunluğunda olmalıdır.")
+    return clean_seq
+
+
+def _reverse_complement(seq: str) -> str:
+    return seq.translate(_COMPLEMENT)[::-1]
+
+
+def parse_fasta_header(header: str, provider: str = "local") -> Tuple[str, str, str, str]:
+    """Parse a FASTA header into (accession, species, strain, hit_def)."""
+    raw = header.lstrip(">").strip()
+    if not raw:
+        return "-", "-", "-", "-"
+
+    if provider == "unite":
+        # e.g. SH1144123.09FU_KY101733_reps|k__Fungi;...;s__Aspergillus_niger
+        # or Aspergillus_niger|KY101733|SH1144123.09FU|reps|k__Fungi;...;s__Aspergillus_niger
+        parts = raw.split("|")
+        acc = "-"
+        for part in parts:
+            if part.startswith("SH") or re.match(r"^[A-Z]{1,4}\d{5,}", part):
+                acc = part
+                break
+        if acc == "-":
+            acc = parts[0].split()[0]
+
+        lineage = parts[-1] if ";" in parts[-1] else raw
+        species = "-"
+        m_sp = re.search(r"(?:^|;)s__([^;|]+)", lineage)
+        if m_sp and m_sp.group(1).lower() not in ("unidentified", "sp", "incertae_sedis"):
+            species = m_sp.group(1).replace("_", " ").strip()
+        else:
+            m_g = re.search(r"(?:^|;)g__([^;|]+)", lineage)
+            if m_g:
+                species = f"{m_g.group(1).replace('_', ' ').strip()} sp."
+        if species == "-":
+            species, _ = parse_species_and_strain(raw.replace("|", " ").replace("_", " "))
+        _, strain = parse_species_and_strain(raw.replace("|", " "))
+        return acc, species or "-", strain, raw
+
+    if provider == "silva":
+        # e.g. AB001724.1.1500 Bacteria;Proteobacteria;...;Escherichia-Shigella;Escherichia coli
+        tokens = raw.split(None, 1)
+        acc = tokens[0]
+        rest = tokens[1] if len(tokens) > 1 else ""
+        if ";" in rest:
+            taxa = [seg.strip() for seg in rest.split(";") if seg.strip()]
+            species = taxa[-1] if taxa else "-"
+        else:
+            species, _ = parse_species_and_strain(rest)
+        _, strain = parse_species_and_strain(rest)
+        return acc, species or "-", strain, raw
+
+    if provider == "gtdb":
+        # e.g. RS_GCF_000005845.2 d__Bacteria;...;g__Escherichia;s__Escherichia coli
+        tokens = raw.split(None, 1)
+        acc = tokens[0]
+        rest = tokens[1] if len(tokens) > 1 else ""
+        species = "-"
+        m_sp = re.search(r"(?:^|;)s__([^;]+)", rest)
+        if m_sp:
+            species = m_sp.group(1).replace("_", " ").strip()
+        else:
+            m_g = re.search(r"(?:^|;)g__([^;]+)", rest)
+            if m_g:
+                species = f"{m_g.group(1).replace('_', ' ').strip()} sp."
+        if species == "-":
+            species, _ = parse_species_and_strain(rest)
+        _, strain = parse_species_and_strain(rest)
+        return acc, species or "-", strain, raw
+
+    # Generic / local / ezbiocloud FASTA
+    tokens = raw.split(None, 1)
+    acc = tokens[0]
+    rest = tokens[1] if len(tokens) > 1 else acc
+    species, strain = parse_species_and_strain(rest)
+    return acc, species, strain, raw
+
+
+def _iter_fasta(fasta_path: Path) -> Iterable[Tuple[str, str]]:
+    """Yield (header, sequence) pairs from a plain or gzipped FASTA file."""
+    opener = gzip.open if fasta_path.suffix.lower() == ".gz" else open
+    header: Optional[str] = None
+    chunks: List[str] = []
+    with opener(fasta_path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if header is not None:
+                    yield header, "".join(chunks).upper()
+                header = line[1:].strip()
+                chunks = []
+            else:
+                chunks.append(line)
+        if header is not None:
+            yield header, "".join(chunks).upper()
+
+
+def _kmer_set(seq: str, k: int = 8) -> set[str]:
+    if len(seq) < k:
+        return {seq} if seq else set()
+    return {seq[i : i + k] for i in range(len(seq) - k + 1)}
+
+
+def _match_fasta_python(
+    clean_seq: str,
+    fasta_path: Path,
+    provider: str = "local",
+    hitlist_size: int = 10,
+) -> List[BlastHit]:
+    """Pure-Python k-mer prefilter + SequenceMatcher alignment against a local FASTA."""
+    k = 8 if len(clean_seq) >= 24 else 5
+    q_kmers = _kmer_set(clean_seq, k)
+    rc_seq = _reverse_complement(clean_seq)
+    rc_kmers = _kmer_set(rc_seq, k)
+
+    scored_candidates: List[Tuple[int, str, str, bool]] = []
+    for header, ref_seq in _iter_fasta(fasta_path):
+        clean_ref = re.sub(r"[^ACGTN]", "", ref_seq)
+        if not clean_ref:
+            continue
+        r_kmers = _kmer_set(clean_ref, k)
+        fwd_shared = len(q_kmers & r_kmers)
+        rev_shared = len(rc_kmers & r_kmers)
+        use_rc = rev_shared > fwd_shared
+        best_shared = rev_shared if use_rc else fwd_shared
+        scored_candidates.append((best_shared, header, clean_ref, use_rc))
+
+    if not scored_candidates:
+        return []
+
+    scored_candidates.sort(key=lambda item: item[0], reverse=True)
+    top_pool = scored_candidates[: max(25, hitlist_size * 5)]
+
+    raw_hits: List[Tuple[float, float, BlastHit]] = []
+    qlen = len(clean_seq)
+    for _shared, header, ref_seq, use_rc in top_pool:
+        q_target = rc_seq if use_rc else clean_seq
+        sm = difflib.SequenceMatcher(None, q_target, ref_seq, autojunk=False)
+        blocks = sm.get_matching_blocks()
+        matched_bases = sum(b.size for b in blocks if b.size > 0)
+        if matched_bases == 0:
+            continue
+
+        # Approximate alignment span on query
+        non_zero = [b for b in blocks if b.size > 0]
+        q_span = (non_zero[-1].a + non_zero[-1].size) - non_zero[0].a
+        r_span = (non_zero[-1].b + non_zero[-1].size) - non_zero[0].b
+        align_len = max(matched_bases, q_span, r_span, 1)
+
+        identity_pct = round((matched_bases / align_len) * 100.0, 2)
+        query_cover_pct = round(min(100.0, (q_span / max(1, qlen)) * 100.0), 2)
+        mismatches = max(0, min(q_span, r_span) - matched_bases)
+        gaps = max(0, abs(q_span - r_span))
+        bit_score = round(matched_bases * 2.0 - mismatches * 3.0 - gaps * 2.0, 1)
+        bit_score = max(0.0, bit_score)
+        evalue = "0.0" if identity_pct >= 98.0 and matched_bases >= 100 else f"{max(1e-180, 10.0 ** (-bit_score / 10.0)):.2e}"
+
+        acc, species, strain, hit_def = parse_fasta_header(header, provider=provider)
+        hit = BlastHit(
+            rank=0,
+            accession=acc,
+            species=species,
+            strain=strain,
+            identity_pct=identity_pct,
+            query_cover_pct=query_cover_pct,
+            evalue=evalue,
+            bit_score=bit_score,
+            align_len=align_len,
+            mismatches=mismatches,
+            gaps=gaps,
+            hit_def=hit_def,
+        )
+        raw_hits.append((identity_pct, bit_score, hit))
+
+    raw_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    results: List[BlastHit] = []
+    for idx, (_, _, hit) in enumerate(raw_hits[:hitlist_size], 1):
+        hit.rank = idx
+        results.append(hit)
+    return results
+
+
+def _is_blast_db(db_path: str) -> bool:
+    return any(Path(f"{db_path}{ext}").exists() for ext in _BLAST_DB_EXTS)
+
+
+def _parse_blast6_tsv(tsv_text: str, provider: str, max_hits: int) -> List[BlastHit]:
+    hits: List[BlastHit] = []
+    for idx, line in enumerate(tsv_text.splitlines(), 1):
+        if idx > max_hits or not line.strip():
+            break
+        cols = line.split("\t")
+        if len(cols) < 12:
+            continue
+        sseqid = cols[1]
+        pident = round(float(cols[2]), 2)
+        align_len = max(1, int(float(cols[3])))
+        mismatches = int(float(cols[4]))
+        gaps = int(float(cols[5]))
+        qstart = int(float(cols[6]))
+        qend = int(float(cols[7]))
+        evalue = cols[10].strip()
+        bit_score = round(float(cols[11]), 1)
+        qcov = round(min(100.0, (abs(qend - qstart) + 1) / max(1, align_len) * 100.0), 2)
+        acc, species, strain, hit_def = parse_fasta_header(sseqid, provider=provider)
+        hits.append(
+            BlastHit(
+                rank=idx,
+                accession=acc,
+                species=species,
+                strain=strain,
+                identity_pct=pident,
+                query_cover_pct=qcov,
+                evalue=evalue,
+                bit_score=bit_score,
+                align_len=align_len,
+                mismatches=mismatches,
+                gaps=gaps,
+                hit_def=hit_def,
+            )
+        )
+    return hits
+
+
+def query_local_db(
+    sequence: str,
+    provider: str = "local",
+    db_path: Optional[str] = None,
+    hitlist_size: int = 10,
+) -> List[BlastHit]:
+    """Query a local FASTA or BLAST+ database using blastn, vsearch, or pure-Python fallback."""
+    clean_seq = _clean_sequence(sequence)
+    resolved_str = (db_path or get_saved_db_path(provider) or "").strip()
+    if not resolved_str:
+        raise ValueError(
+            f"Lokal veritabanı yolu belirtilmedi ({provider}). "
+            f"--db-path veya SANGER_CLI_DB_{provider.upper()} kullanın."
+        )
+
+    p = Path(resolved_str).expanduser()
+    is_bdb = _is_blast_db(str(p))
+    if not is_bdb and not p.is_file():
+        raise FileNotFoundError(f"Veritabanı dosyası bulunamadı: {p}")
+
+    blastn_bin = shutil.which("blastn")
+    if blastn_bin and (is_bdb or p.is_file()):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            q_fa = Path(tmpdir) / "query.fasta"
+            q_fa.write_text(f">query\n{clean_seq}\n", encoding="utf-8")
+            cmd = [
+                blastn_bin,
+                "-query",
+                str(q_fa),
+                "-db" if is_bdb else "-subject",
+                str(p),
+                "-outfmt",
+                "5",
+                "-max_target_seqs",
+                str(hitlist_size),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and "<BlastOutput>" in proc.stdout:
+                return _parse_blast_xml(proc.stdout, max_hits=hitlist_size)
+
+    vsearch_bin = shutil.which("vsearch")
+    if vsearch_bin and p.is_file():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            q_fa = Path(tmpdir) / "query.fasta"
+            out_tsv = Path(tmpdir) / "out.tsv"
+            q_fa.write_text(f">query\n{clean_seq}\n", encoding="utf-8")
+            cmd = [
+                vsearch_bin,
+                "--usearch_global",
+                str(q_fa),
+                "--db",
+                str(p),
+                "--id",
+                "0.7",
+                "--strand",
+                "both",
+                "--maxhits",
+                str(hitlist_size),
+                "--blast6out",
+                str(out_tsv),
+                "--quiet",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and out_tsv.is_file():
+                return _parse_blast6_tsv(
+                    out_tsv.read_text(encoding="utf-8", errors="replace"),
+                    provider=provider,
+                    max_hits=hitlist_size,
+                )
+
+    if not p.is_file():
+        raise RuntimeError(
+            f"blastn ikili dosyası bulunamadı ve '{p}' düz FASTA dosyası değil."
+        )
+    return _match_fasta_python(clean_seq, p, provider=provider, hitlist_size=hitlist_size)
+
+
+def query_bold(
+    sequence: str,
+    database: str = "COX1",
+    hitlist_size: int = 10,
+    timeout: int = 45,
+) -> List[BlastHit]:
+    """Query BOLD Systems Identification Engine API and return BlastHit list."""
+    clean_seq = _clean_sequence(sequence)
+    resp = requests.get(
+        BOLD_API_URL,
+        params={"db": database or "COX1", "sequence": clean_seq},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    body = resp.text.strip()
+    if not body:
+        return []
+
+    hits: List[BlastHit] = []
+    if body.startswith("{") or body.startswith("["):
+        data = resp.json()
+        records = data if isinstance(data, list) else data.get("top_matched_records", data.get("records", []))
+        for idx, rec in enumerate(records[:hitlist_size], 1):
+            if not isinstance(rec, dict):
+                continue
+            acc = str(rec.get("ID") or rec.get("processid") or rec.get("accession") or "-")
+            tax = str(rec.get("taxonomicidentification") or rec.get("species") or "-")
+            sim_raw = float(rec.get("similarity") or rec.get("identity") or 0.0)
+            id_pct = round(sim_raw * 100.0 if sim_raw <= 1.0 else sim_raw, 2)
+            strain = str(rec.get("catalognum") or rec.get("voucher") or "-")
+            title = str(rec.get("sequencedescription") or f"{tax} [{acc}]").strip()
+            hits.append(
+                BlastHit(
+                    rank=idx,
+                    accession=acc,
+                    species=tax or "-",
+                    strain=strain or "-",
+                    identity_pct=id_pct,
+                    query_cover_pct=100.0,
+                    evalue="0.0",
+                    bit_score=round(id_pct * len(clean_seq) / 100.0, 1),
+                    align_len=len(clean_seq),
+                    mismatches=max(0, int(round(len(clean_seq) * (1.0 - id_pct / 100.0)))),
+                    gaps=0,
+                    hit_def=title,
+                )
+            )
+        return hits
+
+    # XML response (<bold_records><record>...)
+    root = ET.fromstring(body)
+    for idx, rec_el in enumerate(root.findall(".//record")[:hitlist_size], 1):
+        acc = (rec_el.findtext("ID") or rec_el.findtext("processid") or "-").strip()
+        tax = (rec_el.findtext("taxonomicidentification") or "-").strip()
+        sim_txt = (rec_el.findtext("similarity") or "0").strip()
+        try:
+            sim_raw = float(sim_txt)
+        except ValueError:
+            sim_raw = 0.0
+        id_pct = round(sim_raw * 100.0 if sim_raw <= 1.0 else sim_raw, 2)
+        strain = (
+            rec_el.findtext(".//specimen/catalognum")
+            or rec_el.findtext(".//specimen/voucher")
+            or "-"
+        ).strip()
+        seq_desc = (rec_el.findtext("sequencedescription") or "").strip()
+        title = f"{tax} {seq_desc}".strip() or acc
+        hits.append(
+            BlastHit(
+                rank=idx,
+                accession=acc,
+                species=tax or "-",
+                strain=strain or "-",
+                identity_pct=id_pct,
+                query_cover_pct=100.0,
+                evalue="0.0",
+                bit_score=round(id_pct * len(clean_seq) / 100.0, 1),
+                align_len=len(clean_seq),
+                mismatches=max(0, int(round(len(clean_seq) * (1.0 - id_pct / 100.0)))),
+                gaps=0,
+                hit_def=title,
+            )
+        )
+    return hits
+
+
+def query_ebi(
+    sequence: str,
+    database: str = "ena_sequence",
+    hitlist_size: int = 10,
+    email: str = "sanger-cli@example.org",
+    poll_interval: int = 5,
+    max_wait_seconds: int = 300,
+    timeout: int = 30,
+) -> List[BlastHit]:
+    """Submit sequence to EMBL-EBI NCBI BLAST REST API, poll status, and parse XML."""
+    clean_seq = _clean_sequence(sequence)
+    run_resp = requests.post(
+        f"{EBI_BLAST_BASE_URL}/run",
+        data={
+            "email": email,
+            "program": "blastn",
+            "stype": "dna",
+            "sequence": clean_seq,
+            "database": database or "ena_sequence",
+            "alignments": str(hitlist_size),
+            "scores": str(hitlist_size),
+        },
+        timeout=timeout,
+    )
+    run_resp.raise_for_status()
+    job_id = run_resp.text.strip()
+    if not job_id:
+        raise RuntimeError("EMBL-EBI BLAST job ID alınamadı.")
+
+    elapsed = 0
+    while elapsed <= max_wait_seconds:
+        st_resp = requests.get(f"{EBI_BLAST_BASE_URL}/status/{job_id}", timeout=timeout)
+        st_resp.raise_for_status()
+        status = st_resp.text.strip().upper()
+        if status == "FINISHED":
+            xml_resp = requests.get(
+                f"{EBI_BLAST_BASE_URL}/result/{job_id}/xml",
+                timeout=timeout,
+            )
+            xml_resp.raise_for_status()
+            return _parse_blast_xml(xml_resp.text, max_hits=hitlist_size)
+        if status in ("FAILURE", "ERROR", "NOT_FOUND"):
+            raise RuntimeError(f"EMBL-EBI BLAST başarısız oldu (status={status}, job={job_id}).")
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+
+    raise TimeoutError(f"EMBL-EBI BLAST zaman aşımı ({max_wait_seconds}s, job={job_id}).")
+
+
+def _parse_json_hits(records: Sequence[Dict[str, Any]], qlen: int, hitlist_size: int) -> List[BlastHit]:
+    hits: List[BlastHit] = []
+    for idx, rec in enumerate(records[:hitlist_size], 1):
+        acc = str(rec.get("accession") or rec.get("id") or "-")
+        title = str(rec.get("title") or rec.get("description") or rec.get("taxon_name") or acc)
+        species_raw = str(rec.get("species") or rec.get("taxon_name") or "").strip()
+        strain_raw = str(rec.get("strain") or "").strip()
+        if not species_raw:
+            species_raw, parsed_strain = parse_species_and_strain(title)
+            if not strain_raw:
+                strain_raw = parsed_strain
+        id_pct = round(float(rec.get("identity_pct") or rec.get("similarity") or rec.get("identity") or 0.0), 2)
+        cov_pct = round(float(rec.get("query_cover_pct") or rec.get("coverage") or 100.0), 2)
+        evalue = str(rec.get("evalue") or "0.0")
+        bit_score = round(float(rec.get("bit_score") or rec.get("bitscore") or 0.0), 1)
+        align_len = int(rec.get("align_len") or qlen)
+        mismatches = int(rec.get("mismatches") or 0)
+        gaps = int(rec.get("gaps") or 0)
+        hits.append(
+            BlastHit(
+                rank=idx,
+                accession=acc,
+                species=species_raw or "-",
+                strain=strain_raw or "-",
+                identity_pct=id_pct,
+                query_cover_pct=cov_pct,
+                evalue=evalue,
+                bit_score=bit_score,
+                align_len=align_len,
+                mismatches=mismatches,
+                gaps=gaps,
+                hit_def=title,
+            )
+        )
+    return hits
+
+
+def query_ddbj(
+    sequence: str,
+    database: str = "ddbjall",
+    hitlist_size: int = 10,
+    poll_interval: int = 5,
+    max_wait_seconds: int = 300,
+    timeout: int = 30,
+) -> List[BlastHit]:
+    """Query DDBJ BLAST web API and return BlastHit list."""
+    clean_seq = _clean_sequence(sequence)
+    resp = requests.post(
+        DDBJ_BLAST_URL,
+        json={
+            "program": "blastn",
+            "database": database or "ddbjall",
+            "query": clean_seq,
+            "format": "XML",
+            "hitlist_size": hitlist_size,
+        },
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    body = resp.text.strip()
+
+    if body.lstrip().startswith("<?xml") or "<BlastOutput>" in body:
+        return _parse_blast_xml(body, max_hits=hitlist_size)
+
+    data = resp.json()
+    if isinstance(data, dict) and "hits" in data:
+        return _parse_json_hits(data["hits"], len(clean_seq), hitlist_size)
+
+    job_id = None
+    if isinstance(data, dict):
+        job_id = data.get("requestId") or data.get("jobId") or data.get("rid")
+    if not job_id:
+        raise RuntimeError("DDBJ BLAST yanıtı çözümlenemedi.")
+
+    elapsed = 0
+    while elapsed <= max_wait_seconds:
+        st_resp = requests.get(f"{DDBJ_BLAST_URL}/{job_id}", timeout=timeout)
+        st_resp.raise_for_status()
+        st_text = st_resp.text.strip()
+        if st_text.lstrip().startswith("<?xml") or "<BlastOutput>" in st_text:
+            return _parse_blast_xml(st_text, max_hits=hitlist_size)
+        st_json = st_resp.json()
+        status = str(st_json.get("status", "")).upper()
+        if status in ("FINISHED", "DONE", "COMPLETED"):
+            if "xml" in st_json:
+                return _parse_blast_xml(str(st_json["xml"]), max_hits=hitlist_size)
+            return _parse_json_hits(st_json.get("hits", []), len(clean_seq), hitlist_size)
+        if status in ("FAILED", "ERROR"):
+            raise RuntimeError(f"DDBJ BLAST başarısız oldu (job={job_id}).")
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+
+    raise TimeoutError(f"DDBJ BLAST zaman aşımı ({max_wait_seconds}s, job={job_id}).")
+
+
+def query_ezbiocloud(
+    sequence: str,
+    database: str = "16S",
+    api_key: Optional[str] = None,
+    db_path: Optional[str] = None,
+    hitlist_size: int = 10,
+    timeout: int = 30,
+) -> List[BlastHit]:
+    """Query EzBioCloud 16S identification API or fall back to a local 16S FASTA DB."""
+    clean_seq = _clean_sequence(sequence)
+    resolved_key = (api_key or get_saved_api_key("ezbiocloud") or "").strip()
+    if resolved_key:
+        resp = requests.post(
+            EZBIOCLOUD_API_URL,
+            headers={
+                "Authorization": f"Bearer {resolved_key}",
+                "x-api-key": resolved_key,
+            },
+            json={
+                "sequence": clean_seq,
+                "database": database or "16S",
+                "max_hits": hitlist_size,
+            },
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        raw_hits = data if isinstance(data, list) else data.get("hits", data.get("results", []))
+        return _parse_json_hits(raw_hits, len(clean_seq), hitlist_size)
+
+    resolved_db = (db_path or get_saved_db_path("ezbiocloud") or "").strip()
+    if resolved_db:
+        return query_local_db(
+            clean_seq,
+            provider="ezbiocloud",
+            db_path=resolved_db,
+            hitlist_size=hitlist_size,
+        )
+
+    raise ValueError(
+        "EzBioCloud için API anahtarı (EZBIOCLOUD_API_KEY / --api-key) "
+        "veya lokal 16S FASTA yolu (--db-path) gereklidir."
+    )
+
+
+def query_custom_api(
+    sequence: str,
+    api_url: str,
+    hitlist_size: int = 10,
+    timeout: int = 45,
+) -> List[BlastHit]:
+    """Query a user-configured custom BLAST REST API endpoint."""
+    clean_seq = _clean_sequence(sequence)
+    resp = requests.post(
+        api_url,
+        json={"sequence": clean_seq, "hitlist_size": hitlist_size},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    text = (resp.text or "").strip()
+    if "<BlastOutput" in text:
+        return _parse_blast_xml(text, max_hits=hitlist_size)
+    data = resp.json()
+    raw_hits = data.get("hits") if isinstance(data, dict) else data
+    if not isinstance(raw_hits, list):
+        return []
+    hits: List[BlastHit] = []
+    for idx, item in enumerate(raw_hits[:hitlist_size], 1):
+        if not isinstance(item, dict):
+            continue
+        species = str(item.get("species") or item.get("taxon_name") or "").strip()
+        strain = str(item.get("strain") or "").strip()
+        hit_def = str(item.get("hit_def") or species or item.get("accession") or "").strip()
+        if not species and hit_def:
+            species, parsed_strain = parse_species_and_strain(hit_def)
+            strain = strain or parsed_strain
+        hits.append(
+            BlastHit(
+                rank=idx,
+                accession=str(item.get("accession") or item.get("id") or f"CUSTOM_{idx}"),
+                species=species,
+                strain=strain,
+                identity_pct=round(float(item.get("identity_pct", item.get("similarity", 0.0))), 2),
+                query_cover_pct=round(float(item.get("query_cover_pct", item.get("coverage", 100.0))), 2),
+                evalue=str(item.get("evalue", "0.0")),
+                bit_score=round(float(item.get("bit_score", 0.0)), 1),
+                align_len=int(item.get("align_len", len(clean_seq))),
+                mismatches=int(item.get("mismatches", 0)),
+                gaps=int(item.get("gaps", 0)),
+                hit_def=hit_def,
+            )
+        )
+    return hits
+
+
+def query_provider(
+    sequence: str,
+    provider: str = "ncbi",
+    database: Optional[str] = None,
+    entrez_query: Optional[str] = None,
+    hitlist_size: int = 10,
+    db_path: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> List[BlastHit]:
+    """Dispatch a sequence query to the selected BLAST/identification provider."""
+    prov = (provider or "ncbi").strip().lower()
+    spec = get_provider_spec(prov)
+    if spec is None:
+        raise ValueError(f"Desteklenmeyen BLAST sağlayıcısı: {provider}")
+
+    db = database or spec.default_db
+
+    if spec.is_custom:
+        resolved_path = (db_path or spec.db_path or "").strip()
+        if resolved_path:
+            return query_local_db(
+                sequence,
+                provider=prov,
+                db_path=resolved_path,
+                hitlist_size=hitlist_size,
+            )
+        if spec.api_url:
+            return query_custom_api(
+                sequence,
+                api_url=spec.api_url,
+                hitlist_size=hitlist_size,
+            )
+        raise ValueError(f"Özel veritabanı için yol veya API URL tanımlı değil: {provider}")
+
+    if prov == "ncbi":
+        return blast_sequence(
+            sequence,
+            database=db,
+            entrez_query=entrez_query,
+            hitlist_size=hitlist_size,
+        )
+    if prov == "bold":
+        return query_bold(sequence, database=db, hitlist_size=hitlist_size)
+    if prov == "ebi":
+        return query_ebi(sequence, database=db, hitlist_size=hitlist_size)
+    if prov == "ddbj":
+        return query_ddbj(sequence, database=db, hitlist_size=hitlist_size)
+    if prov == "ezbiocloud":
+        return query_ezbiocloud(
+            sequence,
+            database=db,
+            api_key=api_key,
+            db_path=db_path,
+            hitlist_size=hitlist_size,
+        )
+    # Local providers: unite, silva, gtdb
+    return query_local_db(
+        sequence,
+        provider=prov,
+        db_path=db_path,
+        hitlist_size=hitlist_size,
+    )

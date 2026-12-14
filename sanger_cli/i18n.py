@@ -1,0 +1,574 @@
+"""Internationalization (i18n) support for sanger-cli (Turkish and English)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+SUPPORTED_LANGS = ("tr", "en")
+DEFAULT_LANG = "tr"
+
+_current_lang: str | None = None
+
+
+def get_config_path() -> Path:
+    """Return the path to the user config.json file."""
+    custom_dir = os.environ.get("SANGER_CLI_CONFIG_DIR", "").strip()
+    if custom_dir:
+        return Path(custom_dir) / "config.json"
+    xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_home:
+        return Path(xdg_home) / "sanger-cli" / "config.json"
+    return Path.home() / ".config" / "sanger-cli" / "config.json"
+
+
+def load_config() -> dict[str, Any]:
+    """Load configuration dictionary from disk, returning {} if missing or invalid."""
+    path = get_config_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_config(data: dict[str, Any]) -> Path:
+    """Persist configuration dictionary to disk."""
+    path = get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
+
+
+def get_configured_lang() -> str | None:
+    """Return the persisted language code if valid, otherwise None."""
+    lang = str(load_config().get("lang", "")).strip().lower()
+    return lang if lang in SUPPORTED_LANGS else None
+
+
+def save_lang(lang: str) -> Path:
+    """Persist the selected language code to the user config file."""
+    normalized = _normalize_lang(lang)
+    cfg = load_config()
+    cfg["lang"] = normalized
+    return save_config(cfg)
+
+
+def _normalize_lang(lang: str) -> str:
+    val = lang.strip().lower()
+    if val not in SUPPORTED_LANGS:
+        raise ValueError(f"Unsupported language: {lang!r}. Expected one of {SUPPORTED_LANGS}.")
+    return val
+
+
+def set_lang(lang: str, persist: bool = False) -> str:
+    """Set the active language for the current process, optionally persisting it."""
+    global _current_lang
+    normalized = _normalize_lang(lang)
+    _current_lang = normalized
+    if persist:
+        save_lang(normalized)
+    return normalized
+
+
+def get_lang() -> str:
+    """Return the active language ('tr' or 'en')."""
+    if _current_lang in SUPPORTED_LANGS:
+        return _current_lang
+    env_lang = os.environ.get("SANGER_CLI_LANG", "").strip().lower()
+    if env_lang in SUPPORTED_LANGS:
+        return env_lang
+    cfg_lang = get_configured_lang()
+    if cfg_lang in SUPPORTED_LANGS:
+        return cfg_lang
+    return DEFAULT_LANG
+
+
+def _parse_lang_choice(raw: str) -> str | None:
+    val = raw.strip().lower()
+    if val in {"1", "tr", "türkçe", "turkce", "turkish"}:
+        return "tr"
+    if val in {"2", "en", "english", "ingilizce"}:
+        return "en"
+    return None
+
+
+def prompt_language_selection() -> str:
+    """Interactively ask the user to choose Turkish or English and persist it."""
+    print("Hangi dili kullanmak istersiniz? / Which language would you like to use?")
+    print("  1) Türkçe (tr)")
+    print("  2) English (en)")
+    while True:
+        try:
+            raw = input("Seçim / Choice [1/2]: ")
+        except EOFError:
+            return set_lang(DEFAULT_LANG, persist=True)
+        chosen = _parse_lang_choice(raw)
+        if chosen is not None:
+            return set_lang(chosen, persist=True)
+        print("Geçersiz seçim / Invalid choice. Lütfen 1 (tr) veya 2 (en) girin / Please enter 1 (tr) or 2 (en).")
+
+
+def init_lang(cli_lang: str | None = None, interactive: bool | None = None) -> str:
+    """Initialize active language from CLI flag, env var, config file, or first-run prompt."""
+    if cli_lang:
+        return set_lang(cli_lang, persist=False)
+    env_lang = os.environ.get("SANGER_CLI_LANG", "").strip().lower()
+    if env_lang in SUPPORTED_LANGS:
+        return set_lang(env_lang, persist=False)
+    cfg_lang = get_configured_lang()
+    if cfg_lang in SUPPORTED_LANGS:
+        return set_lang(cfg_lang, persist=False)
+
+    is_tty = sys.stdin.isatty() if interactive is None else interactive
+    if is_tty:
+        return prompt_language_selection()
+    return set_lang(DEFAULT_LANG, persist=False)
+
+
+TR: dict[str, str] = {
+    # qc.py
+    "qc.fail.len": "Uzunluk < {min_len} bp ({length} bp)",
+    "qc.fail.mean_qv": "Mean QV < {min_mean_qv:.1f} ({mean_qv:.2f})",
+    "qc.fail.q20_pct": "Q20% < {min_q20_pct:.1f}% ({q20_pct:.2f}%)",
+    "qc.fail.crl20": "CRL20 < {min_crl20} bp ({crl20} bp)",
+    "qc.report.title": "SANGER (.ab1 / .fastq) KALITE KONTROL RAPORU - TUM ORNEKLER",
+    "qc.report.folder": "Klasor: {dir_label}",
+    "qc.report.thresholds": (
+        "Esikler: Min Uzunluk={min_len} bp | Min Mean QV={min_mean_qv:.1f} | "
+        "Min Q20%={min_q20_pct:.1f}% | Min CRL20={min_crl20} bp"
+    ),
+    "qc.report.summary": "Toplam: {total} | IYI: {passed_cnt} | KOTU: {failed_cnt}",
+    "qc.report.col.no": "No",
+    "qc.report.col.filename": "Dosya Adi",
+    "qc.report.col.length": "Uzunluk",
+    "qc.report.col.status": "Durum",
+    "qc.status.pass": "IYI",
+    "qc.status.fail": "KOTU",
+    "qc.file.all": "kalite_raporu_tum_ornekler.txt",
+    "qc.file.bad": "kotu_kaliteli_ornekler.txt",
+    "qc.bad.title": "KOTU KALITELI SANGER ORNEKLERI RAPORU",
+    "qc.bad.count": "Kotu Kaliteli Ornek Sayisi: {failed_cnt} / {total}",
+    "qc.bad.none": "Tum ornekler kalite esiklerini gecti. Kotu kaliteli ornek bulunamadi.",
+    "qc.bad.metrics": (
+        "   Metrikler -> Uzunluk: {length} bp | Mean QV: {mean_qv:.2f} | "
+        "Median QV: {median_qv:.1f} | Q20%: {q20_pct:.1f}% | "
+        "Q30%: {q30_pct:.1f}% | CRL20: {crl20} bp | "
+        "CleanPeak%: {cpk_disp} | N: {n_count}"
+    ),
+    "qc.bad.reasons": "   Basarisizlik Nedenleri: {reasons}",
+    # recall.py
+    "recall.err.no_traces": "{filename} içinde geçerli DATA 9-12 kromatogram izi bulunamadı.",
+    # blast_excel.py
+    "blast.sheet.summary": "Özet",
+    "blast.sum.col.sample": "Örnek Adı",
+    "blast.sum.col.length": "Uzunluk (bp)",
+    "blast.sum.col.mean_qv": "Ort. QV",
+    "blast.sum.col.q20": "Q>=20 (%)",
+    "blast.sum.col.crl20": "CRL (Q20)",
+    "blast.sum.col.clean_peak": "Temiz Pik (%)",
+    "blast.sum.col.qc_status": "QC Durumu",
+    "blast.sum.col.top1_acc": "Top-1 NCBI Kodu",
+    "blast.sum.col.top1_species": "Top-1 Tür Adı",
+    "blast.sum.col.top1_strain": "Top-1 Strain / İzolat",
+    "blast.sum.col.top1_id": "Top-1 Benzerlik (%)",
+    "blast.sum.col.top1_cov": "Top-1 Kapsama (%)",
+    "blast.sum.col.top1_eval": "Top-1 E-value",
+    "blast.sum.col.error": "Hata",
+    "blast.samp.col.rank": "Sıra",
+    "blast.samp.col.acc": "NCBI Kodu (Accession)",
+    "blast.samp.col.species": "Tür Adı",
+    "blast.samp.col.strain": "Strain / İzolat",
+    "blast.samp.col.id": "Benzerlik (%)",
+    "blast.samp.col.cov": "Kapsama (Query Cover %)",
+    "blast.samp.col.eval": "E-value",
+    "blast.samp.col.bitscore": "Bit Score",
+    "blast.samp.col.align_len": "Hizalama Uzunluğu",
+    "blast.samp.col.title": "Tam Başlık (Hit Title)",
+    "blast.err.label": "HATA",
+    "blast.no_match": "Eşleşme bulunamadı",
+    "blast.banner": (
+        "Örnek: {sample_name} | Uzunluk: {seq_length} bp | "
+        "Ort. QV: {qv_str} | Q>=20: {q20_str} | CRL20: {crl_str} | "
+        "Temiz Pik: {cpk_str} | Durum: {qc_status_val}"
+    ),
+    "blast.banner_provider": " | Sağlayıcı: {provider_label} ({db_label})",
+    # blast_providers.py
+    "blast.prov.ncbi.name": "NCBI BLAST",
+    "blast.prov.ncbi.desc": "Genel Nükleotid / ITS / 16S",
+    "blast.prov.bold.name": "BOLD Systems",
+    "blast.prov.bold.desc": "Hayvan COI, Bitki rbcL/matK, Mantar ITS DNA Barkodlama",
+    "blast.prov.ebi.name": "EMBL-EBI (ENA) BLAST",
+    "blast.prov.ebi.desc": "Genel Nükleotid / Protein – INSDC",
+    "blast.prov.ddbj.name": "DDBJ BLAST",
+    "blast.prov.ddbj.desc": "Genel Nükleotid – INSDC Asya Ayna",
+    "blast.prov.unite.name": "UNITE",
+    "blast.prov.unite.desc": "Mantar – ITS",
+    "blast.prov.silva.name": "SILVA",
+    "blast.prov.silva.desc": "Bakteri / Arke / Ökaryot – 16S / 18S / 28S rRNA",
+    "blast.prov.gtdb.name": "GTDB (Genome Taxonomy Database)",
+    "blast.prov.gtdb.desc": "Bakteri & Arke",
+    "blast.prov.ezbiocloud.name": "EzBioCloud",
+    "blast.prov.ezbiocloud.desc": "Bakteri & Arke – 16S rRNA",
+    "blast.custom.desc_local": "Özel Lokal Veritabanı",
+    "blast.custom.desc_remote": "Özel Uzak Veritabanı",
+    "blast.menu.provider_title": "\n--- BLAST Veritabanı / Sağlayıcı Seçimi ---",
+    "blast.menu.provider_prompt": "Sağlayıcı no [1]: ",
+    "blast.menu.subdb_title": "\n--- {provider} Veritabanı Seçimi ---",
+    "blast.menu.subdb_prompt": "Veritabanı no [1]: ",
+    "blast.menu.saved_path": "[i] Kayıtlı veritabanı yolu: {path}",
+    "blast.menu.db_path_prompt": "Lokal FASTA / BLAST DB yolu [{default}]: ",
+    "blast.menu.db_path_req": "Lokal FASTA / BLAST DB yolu: ",
+    "blast.menu.save_cfg": "Bu yolu config.json içine kaydet? [E/h]: ",
+    "blast.menu.ez_mode_title": "\n--- EzBioCloud Bağlantı Yöntemi ---",
+    "blast.menu.ez_mode_api": "  1  EzBioCloud API Key ile sorgula",
+    "blast.menu.ez_mode_local": "  2  Lokal 16S FASTA dosyası ile sorgula",
+    "blast.menu.api_key_prompt": "EzBioCloud API Key [{default}]: ",
+    "blast.menu.api_key_req": "EzBioCloud API Key: ",
+    "blast.menu.hits_prompt": "Örnek başına maksimum eşleşme sayısı [10]: ",
+    "blast.menu.out_xlsx": "Çıktı Excel dosya adı [blast_sonuclari.xlsx]: ",
+    "blast.menu.starting": "\n[*] {count} örnek için {provider} ({db}) başlatılıyor (paralel işçi: {workers})...",
+    "blast.menu.querying": "  [{idx}/{total}] Sorgulanıyor: {name} ...",
+    # settings menu
+    "settings.menu.title": "\n--- Ayarlar ---",
+    "settings.menu.1": "  1  Dil Değiştir (TR / EN)",
+    "settings.menu.2": "  2  Yeni BLAST Veritabanı Ekle",
+    "settings.menu.3": "  3  Özel Veritabanlarını Yönet (Listele / Sil)",
+    "settings.menu.back": "  0  Ana Menüye Dön (veya 4)",
+    "settings.menu.invalid": "[!] Geçersiz seçim, lütfen 0-4 girin.",
+    "settings.db.name_prompt": "Veritabanı Adı (ör. MyLab ITS): ",
+    "settings.db.name_empty": "[!] Veritabanı adı boş olamaz.",
+    "settings.db.desc_prompt": "Açıklama (opsiyonel, parantez içinde gösterilir): ",
+    "settings.db.path_prompt": "Lokal Veritabanı Yolu (.fasta/.fa/.fna veya BLAST DB, uzak API için boş bırakın): ",
+    "settings.db.url_prompt": "Uzak REST API URL (opsiyonel): ",
+    "settings.db.path_or_url_req": "[!] Lokal veritabanı yolu veya REST API URL'den en az biri girilmelidir.",
+    "settings.db.added": "[+] Özel BLAST veritabanı eklendi: {name} (id: {db_id})",
+    "settings.db.list_title": "\n--- Kayıtlı Özel BLAST Veritabanları ---",
+    "settings.db.none": "[i] Henüz kayıtlı özel BLAST veritabanı yok.",
+    "settings.db.remove_prompt": "Silmek istediğiniz veritabanı no (iptal için 0 / Enter): ",
+    "settings.db.removed": "[+] Özel veritabanı silindi: {name} (id: {db_id})",
+    "settings.db.invalid_choice": "[!] Geçersiz veritabanı numarası.",
+    "settings.db.path_label": "Yol",
+    "settings.db.url_label": "URL",
+    # cli.py
+    "cli.menu.1": "  1  Kalite Analizi (QC)   — .ab1 / .fastq (klasör, çoklu, tek dosya)",
+    "cli.menu.h": "  H  Hızlı QC              — Tüm klasörü tek tuşla analiz et",
+    "cli.menu.2": "  2  Base Recall           — Çoklu seçim + interaktif parametreler (base_recall/)",
+    "cli.menu.3": "  3  Format Dönüştür       — .ab1 -> fasta/ | fastq/, .fasta -> fastq/",
+    "cli.menu.4": "  4  BLAST                 — Top 10 tür + okuma kalitesi (.xlsx)",
+    "cli.menu.5": "  5  QC & Klasör Ayarları  — QC eşikleri ve çalışma klasörü",
+    "cli.menu.6": "  6  Ayarlar               — Dil ve özel BLAST veritabanları",
+    "cli.menu.7": "  7  Klasör Gezgini (İçeriği Gör / Klasör Değiştir)",
+    "cli.menu.help": "  ?  Yardım                — Komut satırı ve kullanım özeti",
+    "cli.menu.exit": "  0  Çıkış",
+    "cli.menu.shortcuts": "  Kısayollar: ls/dir (içerik) | .. (üst klasör) | cd <yol> (klasör değiştir)",
+    "cli.menu.prompt": "Seçim: ",
+    "cli.menu.bye": "Çıkılıyor. İyi çalışmalar!",
+    "cli.menu.invalid": "[!] Geçersiz seçim, lütfen 0-7, H, ?, ls, .. veya cd <yol> girin.",
+    "cli.header.folder": "Klasör",
+    "cli.header.summary": "  İçerik: {subdirs} klasör | {total_files} dosya (.ab1: {ab1}, .fastq: {fastq}, .fasta: {fasta}, .xlsx: {xlsx}, .txt: {txt}, diğer: {other})",
+    "cli.header.thresholds": "  QC Eşikleri: Len>={min_len} bp  |  MeanQV>={min_mean_qv:.1f}  |  Q20%>={min_q20_pct:.1f}%  |  CRL20>={min_crl20} bp",
+    "nav.cd.changed": "[+] Çalışma klasörü değiştirildi: {path}",
+    "nav.cd.not_found": "[!] Klasör bulunamadı veya geçersiz yol: {raw}",
+    "nav.cd.at_root": "[i] Zaten en üst (kök) klasördesiniz: {path}",
+    "nav.explorer.title": "\n--- Klasör Gezgini (pwd: {path}) ---",
+    "nav.list.pwd": "\n[Klasör] {path}",
+    "nav.list.subdirs_title": "  Alt Klasörler ({count}):",
+    "nav.list.no_subdirs": "  Alt Klasörler: (yok)",
+    "nav.list.files_title": "  Dosyalar ({count}):",
+    "nav.list.no_files": "  Dosyalar: (yok)",
+    "nav.list.summary": "  Özet: .ab1={ab1}, .fastq={fastq}, .fasta={fasta}, .xlsx={xlsx}, .txt={txt}, diğer={other}",
+    "nav.list.permission_denied": "[!] Klasör içeriği okunamadı (izin reddedildi): {path}",
+    "nav.explorer.menu.1": "  1  Alt klasöre gir (veya doğrudan d1, d2... yazın)",
+    "nav.explorer.menu.2": "  2  Üst klasöre çık (..)",
+    "nav.explorer.menu.3": "  3  Yol yazarak klasöre git (~, göreli yol veya sürükle-bırak)",
+    "nav.explorer.menu.4": "  4  Ev klasörüne git (~)",
+    "nav.explorer.menu.5": "  5  Yeni klasör oluştur",
+    "nav.explorer.menu.6": "  6  Gizli dosyaları göster/gizle (Şu an: {state})",
+    "nav.explorer.menu.0": "  0  Bu klasörle Ana Menüye Dön",
+    "nav.state.shown": "Açık",
+    "nav.state.hidden": "Gizli",
+    "nav.explorer.subdir_prompt": "Alt klasör numarası (ör. 1 veya d1, iptal için Enter): ",
+    "nav.explorer.no_subdirs_to_enter": "[i] Girilecek alt klasör bulunmuyor.",
+    "nav.explorer.invalid_subdir": "[!] Geçersiz alt klasör seçimi.",
+    "nav.explorer.path_prompt": "Klasör yolu (~, göreli yol veya sürükle-bırak): ",
+    "nav.explorer.mkdir_prompt": "Yeni klasör adı (veya yolu): ",
+    "nav.explorer.mkdir_empty": "[!] Klasör adı boş olamaz.",
+    "nav.explorer.mkdir_exists": "[!] Klasör zaten mevcut: {path}",
+    "nav.explorer.mkdir_created": "[+] Klasör oluşturuldu: {path}",
+    "nav.explorer.mkdir_enter_prompt": "Yeni oluşturulan klasöre girilsin mi? [E/h]: ",
+    "nav.explorer.mkdir_error": "[!] Klasör oluşturulamadı ({err}): {path}",
+    "nav.explorer.hidden_toggled": "[i] Gizli dosyalar: {state}",
+    "nav.explorer.invalid": "[!] Geçersiz seçim. 0-6, d<N>, .., ~ veya cd <yol> girin.",
+    "nav.explorer.perm_error": "[!] Klasöre erişim izni yok: {path}",
+    "cli.lang.changed": "[+] Dil güncellendi: {lang}",
+    "cli.err.invalid_dir": "[!] Geçerli bir klasör değil: {work_dir}",
+    "cli.err.no_blast_files": "[!] Klasörde .ab1, .fastq veya .fasta dosyası bulunamadı.",
+    "cli.msg.reports": "\n[+] Raporlar: {r0} | {r1}",
+    "cli.msg.converted": "[+] {count} dosya dönüştürüldü -> {dest}",
+    "cli.arg.lang_help": "Arayüz ve çıktı dili (tr veya en)",
+    "cli.parser.desc": "Sanger (.ab1 / .fastq) kalite kontrol, base recall, format dönüşümü ve NCBI BLAST aracı",
+    "cli.parser.dir_help": "Çalışma klasörü (varsayılan: mevcut klasör)",
+    "cli.parser.qc_help": "Klasördeki tüm .ab1/.fastq dosyaları için QC analizi çalıştır",
+    "cli.parser.qc_files_help": "Belirtilen .ab1/.fastq dosyaları için QC analizi çalıştır",
+    "cli.parser.convert_help": "Toplu format dönüşümü",
+    "cli.parser.min_q_help": "ab1_to_fasta için minimum Phred skoru",
+    "cli.parser.default_q_help": "fasta_to_fastq için sabit Phred skoru",
+    "cli.parser.blast_help": "Klasördeki örnekler için BLAST çalıştır ve Excel üret",
+    "cli.parser.provider_help": "BLAST sağlayıcısı",
+    "cli.parser.db_help": "BLAST veritabanı",
+    "cli.parser.db_path_help": "Lokal FASTA veya BLAST DB yolu (unite/silva/gtdb/ezbiocloud veya özel DB)",
+    "cli.parser.api_key_help": "API anahtarı (ör. EzBioCloud)",
+    "cli.parser.workers_help": "Paralel sorgu işçi sayısı (varsayılan: CPU'ya göre otomatik)",
+    "cli.parser.hits_help": "Örnek başına maksimum BLAST sonucu",
+    "cli.parser.out_xlsx_help": "BLAST Excel çıktı dosya adı",
+    "cli.epilog": (
+        "Alt Komutlar:\n"
+        "  qc        Kalite kontrol analizi (.ab1 / .fastq) ve rapor üretimi\n"
+        "  recall    İz bazlı base re-calling (base_recall/ çıktıları)\n"
+        "  convert   Toplu veya tekli format dönüşümü (ab12fasta, ab12fastq, fasta2fastq)\n"
+        "  blast     NCBI BLAST sorgusu ve Top-10 Excel (.xlsx) raporu\n\n"
+        "Etkileşimli Mod:\n"
+        "  sanger-cli                     Mevcut klasörde etkileşimli menüyü açar\n"
+        "  sanger-cli /veri/klasoru       Belirtilen klasörde etkileşimli menüyü açar\n\n"
+        "Örnekler:\n"
+        "  sanger-cli qc -d ./ornekler --min-qv 25\n"
+        "  sanger-cli qc ornek1.ab1 ornek2.fastq --no-txt\n"
+        "  sanger-cli recall bozuk.ab1 --mode full_trace --curv-weight 2.0\n"
+        "  sanger-cli convert ab12fasta -d ./ornekler --min-q 20\n"
+        "  sanger-cli blast -d ./ornekler --db its_refseq_fungi --hits 10 -o sonuc.xlsx\n\n"
+        "Alt komut ayrıntıları için:\n"
+        "  sanger-cli <komut> --help   (ör: sanger-cli qc --help)\n"
+    ),
+}
+
+EN: dict[str, str] = {
+    # qc.py
+    "qc.fail.len": "Length < {min_len} bp ({length} bp)",
+    "qc.fail.mean_qv": "Mean QV < {min_mean_qv:.1f} ({mean_qv:.2f})",
+    "qc.fail.q20_pct": "Q20% < {min_q20_pct:.1f}% ({q20_pct:.2f}%)",
+    "qc.fail.crl20": "CRL20 < {min_crl20} bp ({crl20} bp)",
+    "qc.report.title": "SANGER (.ab1 / .fastq) QUALITY CONTROL REPORT - ALL SAMPLES",
+    "qc.report.folder": "Folder: {dir_label}",
+    "qc.report.thresholds": (
+        "Thresholds: Min Length={min_len} bp | Min Mean QV={min_mean_qv:.1f} | "
+        "Min Q20%={min_q20_pct:.1f}% | Min CRL20={min_crl20} bp"
+    ),
+    "qc.report.summary": "Total: {total} | PASS: {passed_cnt} | FAIL: {failed_cnt}",
+    "qc.report.col.no": "No",
+    "qc.report.col.filename": "Filename",
+    "qc.report.col.length": "Length",
+    "qc.report.col.status": "Status",
+    "qc.status.pass": "PASS",
+    "qc.status.fail": "FAIL",
+    "qc.file.all": "qc_report_all_samples.txt",
+    "qc.file.bad": "qc_report_failed_samples.txt",
+    "qc.bad.title": "FAILED SANGER SAMPLES QUALITY REPORT",
+    "qc.bad.count": "Failed Samples Count: {failed_cnt} / {total}",
+    "qc.bad.none": "All samples passed quality thresholds. No failed samples found.",
+    "qc.bad.metrics": (
+        "   Metrics -> Length: {length} bp | Mean QV: {mean_qv:.2f} | "
+        "Median QV: {median_qv:.1f} | Q20%: {q20_pct:.1f}% | "
+        "Q30%: {q30_pct:.1f}% | CRL20: {crl20} bp | "
+        "CleanPeak%: {cpk_disp} | N: {n_count}"
+    ),
+    "qc.bad.reasons": "   Failure Reasons: {reasons}",
+    # recall.py
+    "recall.err.no_traces": "No valid DATA 9-12 chromatogram traces found in {filename}.",
+    # blast_excel.py
+    "blast.sheet.summary": "Summary",
+    "blast.sum.col.sample": "Sample Name",
+    "blast.sum.col.length": "Length (bp)",
+    "blast.sum.col.mean_qv": "Mean QV",
+    "blast.sum.col.q20": "Q>=20 (%)",
+    "blast.sum.col.crl20": "CRL (Q20)",
+    "blast.sum.col.clean_peak": "Clean Peak (%)",
+    "blast.sum.col.qc_status": "QC Status",
+    "blast.sum.col.top1_acc": "Top-1 NCBI Accession",
+    "blast.sum.col.top1_species": "Top-1 Species",
+    "blast.sum.col.top1_strain": "Top-1 Strain / Isolate",
+    "blast.sum.col.top1_id": "Top-1 Identity (%)",
+    "blast.sum.col.top1_cov": "Top-1 Coverage (%)",
+    "blast.sum.col.top1_eval": "Top-1 E-value",
+    "blast.sum.col.error": "Error",
+    "blast.samp.col.rank": "Rank",
+    "blast.samp.col.acc": "NCBI Accession",
+    "blast.samp.col.species": "Species",
+    "blast.samp.col.strain": "Strain / Isolate",
+    "blast.samp.col.id": "Identity (%)",
+    "blast.samp.col.cov": "Query Cover (%)",
+    "blast.samp.col.eval": "E-value",
+    "blast.samp.col.bitscore": "Bit Score",
+    "blast.samp.col.align_len": "Alignment Length",
+    "blast.samp.col.title": "Full Hit Title",
+    "blast.err.label": "ERROR",
+    "blast.no_match": "No match found",
+    "blast.banner": (
+        "Sample: {sample_name} | Length: {seq_length} bp | "
+        "Mean QV: {qv_str} | Q>=20: {q20_str} | CRL20: {crl_str} | "
+        "Clean Peak: {cpk_str} | Status: {qc_status_val}"
+    ),
+    "blast.banner_provider": " | Provider: {provider_label} ({db_label})",
+    # blast_providers.py
+    "blast.prov.ncbi.name": "NCBI BLAST",
+    "blast.prov.ncbi.desc": "General Nucleotide / ITS / 16S",
+    "blast.prov.bold.name": "BOLD Systems",
+    "blast.prov.bold.desc": "Animal COI, Plant rbcL/matK, Fungal ITS DNA Barcoding",
+    "blast.prov.ebi.name": "EMBL-EBI (ENA) BLAST",
+    "blast.prov.ebi.desc": "General Nucleotide / Protein – INSDC",
+    "blast.prov.ddbj.name": "DDBJ BLAST",
+    "blast.prov.ddbj.desc": "General Nucleotide – INSDC Asia Mirror",
+    "blast.prov.unite.name": "UNITE",
+    "blast.prov.unite.desc": "Fungi – ITS",
+    "blast.prov.silva.name": "SILVA",
+    "blast.prov.silva.desc": "Bacteria / Archaea / Eukarya – 16S / 18S / 28S rRNA",
+    "blast.prov.gtdb.name": "GTDB (Genome Taxonomy Database)",
+    "blast.prov.gtdb.desc": "Bacteria & Archaea",
+    "blast.prov.ezbiocloud.name": "EzBioCloud",
+    "blast.prov.ezbiocloud.desc": "Bacteria & Archaea – 16S rRNA",
+    "blast.custom.desc_local": "Custom Local Database",
+    "blast.custom.desc_remote": "Custom Remote Database",
+    "blast.menu.provider_title": "\n--- BLAST Database / Provider Selection ---",
+    "blast.menu.provider_prompt": "Provider no [1]: ",
+    "blast.menu.subdb_title": "\n--- {provider} Database Selection ---",
+    "blast.menu.subdb_prompt": "Database no [1]: ",
+    "blast.menu.saved_path": "[i] Saved database path: {path}",
+    "blast.menu.db_path_prompt": "Local FASTA / BLAST DB path [{default}]: ",
+    "blast.menu.db_path_req": "Local FASTA / BLAST DB path: ",
+    "blast.menu.save_cfg": "Save this path to config.json? [Y/n]: ",
+    "blast.menu.ez_mode_title": "\n--- EzBioCloud Connection Method ---",
+    "blast.menu.ez_mode_api": "  1  Query via EzBioCloud API Key",
+    "blast.menu.ez_mode_local": "  2  Query via Local 16S FASTA file",
+    "blast.menu.api_key_prompt": "EzBioCloud API Key [{default}]: ",
+    "blast.menu.api_key_req": "EzBioCloud API Key: ",
+    "blast.menu.hits_prompt": "Max hits per sample [10]: ",
+    "blast.menu.out_xlsx": "Output Excel filename [blast_results.xlsx]: ",
+    "blast.menu.starting": "\n[*] Starting {provider} ({db}) for {count} sample(s) (workers: {workers})...",
+    "blast.menu.querying": "  [{idx}/{total}] Querying: {name} ...",
+    # settings menu
+    "settings.menu.title": "\n--- Settings ---",
+    "settings.menu.1": "  1  Change Language (TR / EN)",
+    "settings.menu.2": "  2  Add New BLAST Database",
+    "settings.menu.3": "  3  Manage Custom Databases (List / Remove)",
+    "settings.menu.back": "  0  Back to Main Menu (or 4)",
+    "settings.menu.invalid": "[!] Invalid choice, please enter 0-4.",
+    "settings.db.name_prompt": "Database Name (e.g. MyLab ITS): ",
+    "settings.db.name_empty": "[!] Database name cannot be empty.",
+    "settings.db.desc_prompt": "Description (optional, shown in parentheses): ",
+    "settings.db.path_prompt": "Local Database Path (.fasta/.fa/.fna or BLAST DB, leave blank for remote API): ",
+    "settings.db.url_prompt": "Remote REST API URL (optional): ",
+    "settings.db.path_or_url_req": "[!] At least one of Local Database Path or REST API URL is required.",
+    "settings.db.added": "[+] Custom BLAST database added: {name} (id: {db_id})",
+    "settings.db.list_title": "\n--- Saved Custom BLAST Databases ---",
+    "settings.db.none": "[i] No custom BLAST databases saved yet.",
+    "settings.db.remove_prompt": "Database number to remove (0 / Enter to cancel): ",
+    "settings.db.removed": "[+] Custom database removed: {name} (id: {db_id})",
+    "settings.db.invalid_choice": "[!] Invalid database number.",
+    "settings.db.path_label": "Path",
+    "settings.db.url_label": "URL",
+    # cli.py
+    "cli.menu.1": "  1  Quality Control (QC)  — .ab1 / .fastq (folder, multi, single file)",
+    "cli.menu.h": "  H  Quick QC              — Analyze entire folder with one key",
+    "cli.menu.2": "  2  Base Recall           — Multi-select + interactive parameters (base_recall/)",
+    "cli.menu.3": "  3  Convert Format        — .ab1 -> fasta/ | fastq/, .fasta -> fastq/",
+    "cli.menu.4": "  4  BLAST                 — Top 10 species + read quality (.xlsx)",
+    "cli.menu.5": "  5  QC & Folder Settings  — QC thresholds and working directory",
+    "cli.menu.6": "  6  Settings              — Language and custom BLAST databases",
+    "cli.menu.7": "  7  Folder Explorer (List Contents / Change Directory)",
+    "cli.menu.help": "  ?  Help                  — Command-line and usage summary",
+    "cli.menu.exit": "  0  Exit",
+    "cli.menu.shortcuts": "  Shortcuts : ls/dir (list) | .. (parent) | cd <path> (change directory)",
+    "cli.menu.prompt": "Choice: ",
+    "cli.menu.bye": "Exiting. Have a great day!",
+    "cli.menu.invalid": "[!] Invalid choice, please enter 0-7, H, ?, ls, .., or cd <path>.",
+    "cli.header.folder": "Folder",
+    "cli.header.summary": "  Contents: {subdirs} folder(s) | {total_files} file(s) (.ab1: {ab1}, .fastq: {fastq}, .fasta: {fasta}, .xlsx: {xlsx}, .txt: {txt}, other: {other})",
+    "cli.header.thresholds": "  QC Thresholds: Len>={min_len} bp  |  MeanQV>={min_mean_qv:.1f}  |  Q20%>={min_q20_pct:.1f}%  |  CRL20>={min_crl20} bp",
+    "nav.cd.changed": "[+] Working directory changed: {path}",
+    "nav.cd.not_found": "[!] Folder not found or invalid path: {raw}",
+    "nav.cd.at_root": "[i] Already at root directory: {path}",
+    "nav.explorer.title": "\n--- Folder Explorer (pwd: {path}) ---",
+    "nav.list.pwd": "\n[Folder] {path}",
+    "nav.list.subdirs_title": "  Subfolders ({count}):",
+    "nav.list.no_subdirs": "  Subfolders: (none)",
+    "nav.list.files_title": "  Files ({count}):",
+    "nav.list.no_files": "  Files: (none)",
+    "nav.list.summary": "  Summary: .ab1={ab1}, .fastq={fastq}, .fasta={fasta}, .xlsx={xlsx}, .txt={txt}, other={other}",
+    "nav.list.permission_denied": "[!] Cannot read folder contents (permission denied): {path}",
+    "nav.explorer.menu.1": "  1  Enter subfolder (or type d1, d2... directly)",
+    "nav.explorer.menu.2": "  2  Go to parent folder (..)",
+    "nav.explorer.menu.3": "  3  Go to path (~, relative path, or drag-and-drop)",
+    "nav.explorer.menu.4": "  4  Go to Home folder (~)",
+    "nav.explorer.menu.5": "  5  Create new folder",
+    "nav.explorer.menu.6": "  6  Toggle hidden files (Current: {state})",
+    "nav.explorer.menu.0": "  0  Return to Main Menu with this folder",
+    "nav.state.shown": "Shown",
+    "nav.state.hidden": "Hidden",
+    "nav.explorer.subdir_prompt": "Subfolder number (e.g. 1 or d1, Enter to cancel): ",
+    "nav.explorer.no_subdirs_to_enter": "[i] No subfolders to enter.",
+    "nav.explorer.invalid_subdir": "[!] Invalid subfolder selection.",
+    "nav.explorer.path_prompt": "Folder path (~, relative path, or drag-and-drop): ",
+    "nav.explorer.mkdir_prompt": "New folder name (or path): ",
+    "nav.explorer.mkdir_empty": "[!] Folder name cannot be empty.",
+    "nav.explorer.mkdir_exists": "[!] Folder already exists: {path}",
+    "nav.explorer.mkdir_created": "[+] Folder created: {path}",
+    "nav.explorer.mkdir_enter_prompt": "Enter the newly created folder? [Y/n]: ",
+    "nav.explorer.mkdir_error": "[!] Failed to create folder ({err}): {path}",
+    "nav.explorer.hidden_toggled": "[i] Hidden files: {state}",
+    "nav.explorer.invalid": "[!] Invalid choice. Enter 0-6, d<N>, .., ~, or cd <path>.",
+    "nav.explorer.perm_error": "[!] Permission denied for folder: {path}",
+    "cli.lang.changed": "[+] Language updated: {lang}",
+    "cli.err.invalid_dir": "[!] Not a valid directory: {work_dir}",
+    "cli.err.no_blast_files": "[!] No .ab1, .fastq, or .fasta files found in directory.",
+    "cli.msg.reports": "\n[+] Reports: {r0} | {r1}",
+    "cli.msg.converted": "[+] Converted {count} file(s) -> {dest}",
+    "cli.arg.lang_help": "UI and output language (tr or en)",
+    "cli.parser.desc": "Sanger (.ab1 / .fastq) quality control, base recall, format conversion, and NCBI BLAST tool",
+    "cli.parser.dir_help": "Working directory (default: current directory)",
+    "cli.parser.qc_help": "Run QC analysis for all .ab1/.fastq files in directory",
+    "cli.parser.qc_files_help": "Run QC analysis for specified .ab1/.fastq files",
+    "cli.parser.convert_help": "Batch format conversion",
+    "cli.parser.min_q_help": "Minimum Phred score for ab1_to_fasta",
+    "cli.parser.default_q_help": "Fixed Phred score for fasta_to_fastq",
+    "cli.parser.blast_help": "Run BLAST for samples in directory and export Excel",
+    "cli.parser.provider_help": "BLAST provider",
+    "cli.parser.db_help": "BLAST database",
+    "cli.parser.db_path_help": "Local FASTA or BLAST DB path (unite/silva/gtdb/ezbiocloud or custom DB)",
+    "cli.parser.api_key_help": "API key (e.g. EzBioCloud)",
+    "cli.parser.workers_help": "Number of parallel query workers (default: auto by CPU)",
+    "cli.parser.hits_help": "Maximum BLAST hits per sample",
+    "cli.parser.out_xlsx_help": "BLAST Excel output filename",
+    "cli.epilog": (
+        "Subcommands:\n"
+        "  qc        Quality control analysis (.ab1 / .fastq) and report generation\n"
+        "  recall    Trace-based base re-calling (base_recall/ outputs)\n"
+        "  convert   Batch or single format conversion (ab12fasta, ab12fastq, fasta2fastq)\n"
+        "  blast     NCBI BLAST query and Top-10 Excel (.xlsx) report\n\n"
+        "Interactive Mode:\n"
+        "  sanger-cli                     Open interactive menu in current directory\n"
+        "  sanger-cli /data/folder        Open interactive menu in specified directory\n\n"
+        "Examples:\n"
+        "  sanger-cli qc -d ./samples --min-qv 25\n"
+        "  sanger-cli qc sample1.ab1 sample2.fastq --no-txt\n"
+        "  sanger-cli recall bad.ab1 --mode full_trace --curv-weight 2.0\n"
+        "  sanger-cli convert ab12fasta -d ./samples --min-q 20\n"
+        "  sanger-cli blast -d ./samples --db its_refseq_fungi --hits 10 -o result.xlsx\n\n"
+        "For subcommand details:\n"
+        "  sanger-cli <command> --help   (e.g., sanger-cli qc --help)\n"
+    ),
+}
+
+
+def t(key: str, **kwargs: Any) -> str:
+    """Translate a message key into the active language."""
+    lang = get_lang()
+    table = EN if lang == "en" else TR
+    template = table.get(key) or TR.get(key) or key
+    if kwargs:
+        return template.format(**kwargs)
+    return template

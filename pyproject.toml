@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sanger-cli"
+version = "1.0.0"
+description = "Sanger dizileme (.ab1) kalite kontrol, base recall, format donusumu ve NCBI BLAST araci"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "biopython>=1.80",
+    "openpyxl>=3.1",
+    "requests>=2.28",
+]
+
+[project.scripts]
+sanger-cli = "sanger_cli.cli:main"
+sangercli = "sanger_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sanger_cli*"]

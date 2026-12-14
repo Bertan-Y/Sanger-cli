@@ -1,0 +1,1782 @@
+"""sanger-cli etkileşimli Türkçe CLI ve komut satırı arayüzü."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from Bio import SeqIO
+
+from . import __version__
+from .ab1_io import (
+    ab1_to_fasta,
+    ab1_to_fastq,
+    batch_ab1_to_fasta,
+    batch_ab1_to_fastq,
+    batch_fasta_to_fastq,
+    fasta_to_fastq,
+    read_ab1,
+)
+from .blast_excel import SUPPORTED_DATABASES, SampleBlastResult, run_blast_batch
+from .blast_providers import (
+    add_custom_database,
+    compute_workers,
+    get_all_providers,
+    get_provider_description,
+    get_provider_label,
+    get_saved_api_key,
+    get_saved_db_path,
+    load_custom_databases,
+    remove_custom_database,
+    save_api_key,
+    save_db_path,
+)
+from .i18n import init_lang, prompt_language_selection, t
+from .qc import (
+    QC_SUPPORTED_EXTENSIONS,
+    QCThresholds,
+    SampleQC,
+    analyze_directory,
+    analyze_files,
+    evaluate_sample,
+    format_qc_report,
+    write_qc_reports,
+)
+from .recall import RecallParams, recall_ab1
+
+
+def parse_multi_selection(
+    expr: str,
+    total_count: int,
+    bad_indices: Optional[Sequence[int]] = None,
+) -> List[int]:
+    """Parse multi-select input like '1,3,5', '1-4', 'hepsi', or 'kotuler' into 0-based indices."""
+    raw = expr.strip().lower()
+    if not raw:
+        return []
+    if raw in ("hepsi", "all", "*"):
+        return list(range(total_count))
+    if raw in ("kotuler", "kötüler", "bad", "fail"):
+        return sorted(set(bad_indices or []))
+
+    selected: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            bounds = token.split("-", 1)
+            try:
+                start = int(bounds[0].strip())
+                end = int(bounds[1].strip())
+            except ValueError:
+                raise ValueError(f"Geçersiz aralık: '{token}'")
+            if start > end:
+                start, end = end, start
+            for num in range(start, end + 1):
+                if 1 <= num <= total_count:
+                    selected.add(num - 1)
+        else:
+            try:
+                num = int(token)
+            except ValueError:
+                raise ValueError(f"Geçersiz seçim: '{token}'")
+            if 1 <= num <= total_count:
+                selected.add(num - 1)
+
+    return sorted(selected)
+
+
+def prompt_save_txt(
+    report_text: str,
+    default_dir: Path,
+    default_filename: str,
+) -> Optional[Path]:
+    """Offer to save a formatted summary/report string as a .txt file."""
+    ans = input("\nBu çıktıyı .txt dosyası olarak kaydetmek ister misiniz? [E/h]: ").strip().lower()
+    if ans in ("h", "hayir", "hayır", "n", "no"):
+        return None
+    if ans not in ("", "e", "evet", "y", "yes"):
+        return None
+
+    raw_name = input(f"Dosya adı [{default_filename}]: ").strip() or default_filename
+    candidate = Path(raw_name)
+    if candidate.suffix == "":
+        candidate = candidate.with_suffix(".txt")
+    target = candidate if candidate.is_absolute() else (default_dir / candidate)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(report_text, encoding="utf-8")
+    print(f"[+] Çıktı kaydedildi: {target}")
+    return target
+
+
+_FILE_TYPE_MAP: Dict[str, str] = {
+    ".ab1": "AB1",
+    ".fastq": "FASTQ",
+    ".fq": "FASTQ",
+    ".fasta": "FASTA",
+    ".fa": "FASTA",
+    ".fna": "FASTA",
+    ".fas": "FASTA",
+    ".xlsx": "XLSX",
+    ".xls": "XLSX",
+    ".txt": "TXT",
+}
+
+
+@dataclass(frozen=True)
+class FileEntry:
+    """Metadata for a file entry in a directory listing."""
+
+    path: Path
+    name: str
+    size_bytes: int
+    size_human: str
+    file_type: str
+
+
+def _format_size(size_bytes: int) -> str:
+    """Format a byte count as a human-readable size string."""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    value = float(size_bytes)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.1f} {unit}"
+    return f"{value:.1f} TB"
+
+
+def _classify_file_type(path: Path) -> str:
+    """Return a short uppercase type tag for a file based on its extension."""
+    return _FILE_TYPE_MAP.get(path.suffix.lower(), "OTHER")
+
+
+def _summarize_directory_counts(
+    subdirs: Sequence[Path],
+    files: Sequence[FileEntry],
+) -> Dict[str, int]:
+    """Count subdirectories and files grouped by bioinformatics type."""
+    counts = {
+        "subdirs": len(subdirs),
+        "total_files": len(files),
+        "ab1": 0,
+        "fastq": 0,
+        "fasta": 0,
+        "xlsx": 0,
+        "txt": 0,
+        "other": 0,
+    }
+    for entry in files:
+        key = entry.file_type.lower()
+        if key in counts:
+            counts[key] += 1
+        else:
+            counts["other"] += 1
+    return counts
+
+
+def _list_directory_contents(
+    work_dir: Path,
+    show_hidden: bool = False,
+) -> Tuple[List[Path], List[FileEntry]]:
+    """Return sorted (subdirs, files) for work_dir with sizes and type tags."""
+    try:
+        entries = list(work_dir.iterdir())
+    except OSError:
+        print(t("nav.list.permission_denied", path=work_dir))
+        return [], []
+
+    subdirs: List[Path] = []
+    files: List[FileEntry] = []
+    for entry in entries:
+        if not show_hidden and entry.name.startswith("."):
+            continue
+        try:
+            if entry.is_dir():
+                subdirs.append(entry)
+            elif entry.is_file():
+                try:
+                    size_bytes = entry.stat().st_size
+                except OSError:
+                    size_bytes = 0
+                files.append(
+                    FileEntry(
+                        path=entry,
+                        name=entry.name,
+                        size_bytes=size_bytes,
+                        size_human=_format_size(size_bytes),
+                        file_type=_classify_file_type(entry),
+                    )
+                )
+        except OSError:
+            continue
+
+    subdirs.sort(key=lambda p: p.name.lower())
+    files.sort(key=lambda f: f.name.lower())
+    return subdirs, files
+
+
+def _resolve_target_dir(current_dir: Path, raw_input: str) -> Optional[Path]:
+    """Resolve user-supplied directory path (~, relative, or quoted drag-and-drop)."""
+    cleaned = raw_input.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return None
+
+    expanded = os.path.expanduser(cleaned)
+    candidate = Path(expanded)
+    if not candidate.is_absolute():
+        candidate = current_dir / candidate
+    try:
+        resolved = candidate.resolve()
+        if resolved.is_dir():
+            return resolved
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _print_directory_listing(
+    work_dir: Path,
+    show_hidden: bool = False,
+) -> Tuple[List[Path], List[FileEntry]]:
+    """Print current directory contents and return (subdirs, files)."""
+    print(t("nav.list.pwd", path=work_dir))
+    subdirs, files = _list_directory_contents(work_dir, show_hidden=show_hidden)
+
+    if subdirs:
+        print(t("nav.list.subdirs_title", count=len(subdirs)))
+        for idx, subdir in enumerate(subdirs, 1):
+            print(f"    [D{idx}] {subdir.name}/")
+    else:
+        print(t("nav.list.no_subdirs"))
+
+    if files:
+        print(t("nav.list.files_title", count=len(files)))
+        for idx, entry in enumerate(files, 1):
+            name = entry.name if len(entry.name) <= 38 else entry.name[:35] + "..."
+            print(f"    [{idx:>2}] {name:<38} {entry.size_human:>9}  [{entry.file_type}]")
+    else:
+        print(t("nav.list.no_files"))
+
+    counts = _summarize_directory_counts(subdirs, files)
+    print(t("nav.list.summary", **counts))
+    return subdirs, files
+
+
+def _print_header(work_dir: Path, th: QCThresholds) -> None:
+    print("\n" + "=" * 78)
+    print(f"  SANGER-CLI v{__version__}  |  {t('cli.header.folder')}: {work_dir}")
+    if work_dir.is_dir():
+        try:
+            subdirs, files = _list_directory_contents(work_dir, show_hidden=False)
+            counts = _summarize_directory_counts(subdirs, files)
+            print(t("cli.header.summary", **counts))
+        except OSError:
+            pass
+    print(
+        t(
+            "cli.header.thresholds",
+            min_len=th.min_len,
+            min_mean_qv=th.min_mean_qv,
+            min_q20_pct=th.min_q20_pct,
+            min_crl20=th.min_crl20,
+        )
+    )
+    print("=" * 78)
+
+
+def _print_interactive_help() -> None:
+    print(
+        "\n--- sanger-cli Kullanım Özeti ---\n"
+        "  Etkileşimli Seçim İpuçları:\n"
+        "    Çoklu seçim : 1,3,5  |  1-4  |  hepsi  |  kotuler\n"
+        "    Hızlı QC    : Ana menüde 'H' ile tüm klasörü tek tuşla analiz edin\n"
+        "\n"
+        "  Komut Satırı Alt Komutları:\n"
+        "    sanger-cli qc [DOSYA ...] [-d DIR]      Kalite kontrol analizi (.ab1/.fastq)\n"
+        "    sanger-cli recall DOSYA ... [SEÇENEK]   İz bazlı base re-calling\n"
+        "    sanger-cli convert TUR [DOSYA ...]      ab12fasta | ab12fastq | fasta2fastq\n"
+        "    sanger-cli blast [DOSYA ...] [--db DB]  NCBI BLAST -> Excel (.xlsx)\n"
+        "\n"
+        "  Ayrıntılı yardım için: sanger-cli --help  veya  sanger-cli <komut> --help"
+    )
+
+
+def _print_qc_table(results: Sequence[SampleQC]) -> None:
+    if not results:
+        print("\n[!] Analiz edilecek .ab1 veya .fastq/.fq dosyası bulunamadı.")
+        return
+
+    print(
+        f"\n{'No':>3}  {'Dosya Adı':<34} {'Uzunluk':>7} {'MeanQV':>7} "
+        f"{'Q20%':>6} {'CRL20':>6} {'CleanPk%':>8} {'Durum':<10}"
+    )
+    print("-" * 88)
+    for idx, r in enumerate(results, 1):
+        name = r.filename if len(r.filename) <= 34 else r.filename[:31] + "..."
+        durum = "IYI" if r.passed else "KOTU"
+        if r.is_recalled:
+            durum += " [R]"
+        cpk_str = f"{r.clean_peak_pct:>8.1f}" if r.clean_peak_pct is not None else f"{'-':>8}"
+        print(
+            f"{idx:>3}  {name:<34} {r.length:>7} {r.mean_qv:>7.2f} "
+            f"{r.q20_pct:>6.1f} {r.crl20:>6} {cpk_str} {durum:<10}"
+        )
+
+
+def _list_qc_candidates(work_dir: Path) -> List[Path]:
+    return sorted(
+        p for p in work_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in QC_SUPPORTED_EXTENSIONS
+    )
+
+
+def _run_and_present_qc(
+    file_paths: Sequence[Path],
+    work_dir: Path,
+    th: QCThresholds,
+    default_txt_name: str = "kalite_analizi_ozeti.txt",
+) -> List[SampleQC]:
+    if not file_paths:
+        print("\n[!] Analiz edilecek .ab1 veya .fastq/.fq dosyası bulunamadı.")
+        return []
+
+    results, _ = analyze_files(file_paths, thresholds=th, out_dir=work_dir, write_txt=False)
+    _print_qc_table(results)
+
+    passed_cnt = sum(1 for r in results if r.passed)
+    print(f"\nÖzet: Toplam {len(results)} | IYI: {passed_cnt} | KOTU: {len(results) - passed_cnt}")
+
+    report_text = format_qc_report(results, out_dir=work_dir, thresholds=th)
+
+    std_ans = input(
+        "\nStandart QC raporları (kalite_raporu_tum_ornekler.txt & kotu_kaliteli_ornekler.txt) "
+        "oluşturulsun mu? [E/h]: "
+    ).strip().lower()
+    if std_ans in ("", "e", "evet", "y", "yes"):
+        reports = write_qc_reports(results, work_dir, thresholds=th)
+        print("[+] Standart raporlar oluşturuldu:")
+        print(f"    - {reports[0]}")
+        print(f"    - {reports[1]}")
+
+    prompt_save_txt(report_text, work_dir, default_txt_name)
+    return results
+
+
+def _quick_folder_qc(work_dir: Path, th: QCThresholds) -> List[SampleQC]:
+    print("\n[*] Klasördeki tüm .ab1 ve .fastq/.fq dosyaları taranıyor...")
+    files = _list_qc_candidates(work_dir)
+    return _run_and_present_qc(files, work_dir, th, default_txt_name="kalite_klasor_ozeti.txt")
+
+
+def _edit_recall_params(params: RecallParams) -> None:
+    while True:
+        print("\n--- Base Recall Parametreleri ---")
+        print(f"  1. start_mode     : {params.start_mode}  ('after_last_called' veya 'full_trace')")
+        print(f"  2. start_point    : {params.start_point}  (0 = otomatik)")
+        print(f"  3. end_point      : {params.end_point}  (0 = iz sonu)")
+        print(f"  4. target_spacing : {params.target_spacing}  (0.0 = PLOC medyanından otomatik, yedek 11.5)")
+        print(f"  5. min_spacing    : {params.min_spacing}")
+        print(f"  6. max_spacing    : {params.max_spacing}")
+        print(f"  7. adapt_rate     : {params.adapt_rate}")
+        print(f"  8. curv_weight    : {params.curv_weight}")
+        print(f"  9. min_amp        : {params.min_amp}")
+        print(f" 10. win_left       : {params.win_left}")
+        print(f" 11. win_right      : {params.win_right}")
+        print("  0. Parametre düzenlemeyi bitir ve devam et")
+
+        choice = input("Değiştirmek istediğiniz parametre no (devam için 0 veya Enter): ").strip()
+        if choice in ("", "0"):
+            break
+
+        try:
+            if choice == "1":
+                val = input("Yeni start_mode (after_last_called / full_trace): ").strip()
+                if val in ("after_last_called", "full_trace"):
+                    params.start_mode = val
+                else:
+                    print("[!] Geçersiz mod.")
+            elif choice == "2":
+                params.start_point = int(input("Yeni start_point (int): ").strip())
+            elif choice == "3":
+                params.end_point = int(input("Yeni end_point (int): ").strip())
+            elif choice == "4":
+                params.target_spacing = float(input("Yeni target_spacing (float): ").strip())
+            elif choice == "5":
+                params.min_spacing = float(input("Yeni min_spacing (float): ").strip())
+            elif choice == "6":
+                params.max_spacing = float(input("Yeni max_spacing (float): ").strip())
+            elif choice == "7":
+                params.adapt_rate = float(input("Yeni adapt_rate (float): ").strip())
+            elif choice == "8":
+                params.curv_weight = float(input("Yeni curv_weight (float): ").strip())
+            elif choice == "9":
+                params.min_amp = int(input("Yeni min_amp (int): ").strip())
+            elif choice == "10":
+                params.win_left = float(input("Yeni win_left (float): ").strip())
+            elif choice == "11":
+                params.win_right = float(input("Yeni win_right (float): ").strip())
+            else:
+                print("[!] Geçersiz numara.")
+        except ValueError:
+            print("[!] Geçersiz sayısal değer.")
+
+
+def _menu_qc(work_dir: Path, th: QCThresholds) -> List[SampleQC]:
+    print("\n--- Kalite Analizi (QC) ---")
+    print("  1  Tüm Klasör      — .ab1 ve .fastq/.fq dosyalarını analiz et")
+    print("  2  Çoklu Seçim     — Klasörden seç (1,3,5 | 1-4 | hepsi)")
+    print("  3  Tek Dosya       — Yol gir veya listeden seç")
+    print("  0  Geri")
+    sub = input("Seçim [1]: ").strip() or "1"
+
+    if sub == "0":
+        return []
+    if sub == "1":
+        return _quick_folder_qc(work_dir, th)
+
+    candidates = _list_qc_candidates(work_dir)
+    if sub == "2":
+        if not candidates:
+            print("\n[!] Klasörde .ab1 veya .fastq/.fq dosyası bulunamadı.")
+            return []
+        print("\n--- Klasördeki Dosyalar ---")
+        for i, p in enumerate(candidates, 1):
+            print(f"  {i:>2}. {p.name}")
+        sel = input("Seçim ('1,3,5' | '1-4' | 'hepsi'): ").strip()
+        try:
+            indices = parse_multi_selection(sel, len(candidates))
+        except ValueError as exc:
+            print(f"[!] {exc}")
+            return []
+        if not indices:
+            print("[!] Hiçbir dosya seçilmedi.")
+            return []
+        selected = [candidates[i] for i in indices]
+        return _run_and_present_qc(selected, work_dir, th, default_txt_name="kalite_secili_ozeti.txt")
+
+    if sub == "3":
+        raw_path = input("Dosya yolu girin (klasörden seçmek için boş bırakın): ").strip()
+        if raw_path:
+            cand = Path(raw_path).expanduser()
+            if not cand.is_file():
+                cand = work_dir / raw_path
+            if not cand.is_file():
+                print(f"[!] Dosya bulunamadı: {raw_path}")
+                return []
+            if cand.suffix.lower() not in QC_SUPPORTED_EXTENSIONS:
+                print(f"[!] Desteklenmeyen uzantı: {cand.suffix} (desteklenen: .ab1, .fastq, .fq)")
+                return []
+            return _run_and_present_qc([cand], work_dir, th, default_txt_name=f"{cand.stem}_qc_ozeti.txt")
+
+        if not candidates:
+            print("\n[!] Klasörde .ab1 veya .fastq/.fq dosyası bulunamadı.")
+            return []
+        print("\n--- Tek Dosya Seçimi ---")
+        for i, p in enumerate(candidates, 1):
+            print(f"  {i:>2}. {p.name}")
+        sel = input("Dosya numarası: ").strip()
+        try:
+            idx = int(sel) - 1
+            target = candidates[idx]
+        except (ValueError, IndexError):
+            print("[!] Geçersiz dosya numarası.")
+            return []
+        return _run_and_present_qc([target], work_dir, th, default_txt_name=f"{target.stem}_qc_ozeti.txt")
+
+    print("[!] Geçersiz seçim.")
+    return []
+
+
+def _menu_recall(work_dir: Path, th: QCThresholds, params: RecallParams) -> None:
+    results, _ = analyze_directory(work_dir, thresholds=th, exclude_recalled=True, write_reports=False)
+    if not results:
+        print("\n[!] Klasörde orijinal .ab1 dosyası bulunamadı.")
+        return
+
+    _print_qc_table(results)
+    bad_indices = [i for i, r in enumerate(results) if not r.passed]
+
+    print("\nSeçim örnekleri: '1,3,5' | '1-4' | 'hepsi' | 'kotuler'")
+    sel_raw = input("Recall uygulanacak örnek(ler): ").strip()
+    try:
+        indices = parse_multi_selection(sel_raw, len(results), bad_indices=bad_indices)
+    except ValueError as exc:
+        print(f"[!] {exc}")
+        return
+
+    if not indices:
+        print("[!] Hiçbir örnek seçilmedi.")
+        return
+
+    selected_names = ", ".join(results[i].filename for i in indices)
+    print(f"\n[*] Seçilen örnekler ({len(indices)}): {selected_names}")
+    _edit_recall_params(params)
+
+    summary_lines: List[str] = [
+        "=" * 78,
+        "SANGER-CLI BASE RECALL OZETI",
+        f"Klasör: {work_dir}",
+        f"Mod: {params.start_mode} | CurvWeight: {params.curv_weight} | MinAmp: {params.min_amp}",
+        "=" * 78,
+    ]
+    print(f"\n[*] {len(indices)} örnek için Base Recall başlatılıyor (mod: {params.start_mode})...")
+    for idx in indices:
+        sample = results[idx]
+        try:
+            res = recall_ab1(sample.path, params=params)
+            line1 = (
+                f"  [+] {sample.filename}: {res.original_len} bp -> {res.recalled_len} bp "
+                f"(+{res.rescued_len} baz, spacing={res.estimated_spacing})"
+            )
+            line2 = (
+                f"      -> base_recall/{res.recalled_ab1.name}, "
+                f"base_recall/fasta/{res.recalled_fasta.name}, "
+                f"base_recall/fastq/{res.recalled_fastq.name}"
+            )
+            print(line1)
+            print(line2)
+            summary_lines.extend([line1, line2])
+            if res.rescued_fasta:
+                line3 = f"      -> base_recall/fasta/{res.rescued_fasta.name}"
+                print(line3)
+                summary_lines.append(line3)
+        except Exception as exc:
+            err_line = f"  [!] {sample.filename} hata: {exc}"
+            print(err_line)
+            summary_lines.append(err_line)
+
+    summary_lines.append("=" * 78)
+    prompt_save_txt("\n".join(summary_lines) + "\n", work_dir, "base_recall_ozeti.txt")
+
+
+def _menu_convert(work_dir: Path) -> None:
+    print("\n--- Format Dönüşümü ---")
+    print(f"Çıktı klasörleri: {work_dir / 'fasta'} | {work_dir / 'fastq'}")
+    print("  1  .ab1   -> fasta/   (isteğe bağlı kalite kırpma)")
+    print("  2  .ab1   -> fastq/   (gerçek PCON Phred+33)")
+    print("  3  .fasta -> fastq/   (sabit Phred+33)")
+    print("  0  Geri")
+    choice = input("Seçim: ").strip()
+    if choice == "0" or not choice:
+        return
+
+    summary_lines: List[str] = [
+        "=" * 78,
+        "SANGER-CLI FORMAT DONUSUM OZETI",
+        f"Klasör: {work_dir}",
+    ]
+
+    if choice in ("1", "2"):
+        ab1_files = sorted(p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ab1")
+        if not ab1_files:
+            print("[!] Klasörde .ab1 dosyası yok.")
+            return
+        for i, p in enumerate(ab1_files, 1):
+            print(f"  {i:>2}. {p.name}")
+        sel = input("Seçim ('hepsi' veya numara/aralık ör: 1,2): ").strip()
+        try:
+            indices = parse_multi_selection(sel, len(ab1_files))
+        except ValueError as exc:
+            print(f"[!] {exc}")
+            return
+        if not indices:
+            return
+
+        if choice == "1":
+            mq_raw = input("Minimum kalite kırpma eşiği (min_q, 0 = kırpma yok) [0]: ").strip()
+            min_q = int(mq_raw) if mq_raw else 0
+            summary_lines.append(f"Dönüşüm: .ab1 -> fasta/ (min_q={min_q})")
+            summary_lines.append("-" * 78)
+            for idx in indices:
+                src = ab1_files[idx]
+                out = ab1_to_fasta(src, min_q=min_q)
+                line = f"  [+] {src.name} -> fasta/{out.name}"
+                print(line)
+                summary_lines.append(line)
+        else:
+            summary_lines.append("Dönüşüm: .ab1 -> fastq/ (gerçek PCON Phred+33)")
+            summary_lines.append("-" * 78)
+            for idx in indices:
+                src = ab1_files[idx]
+                out = ab1_to_fastq(src)
+                line = f"  [+] {src.name} -> fastq/{out.name}"
+                print(line)
+                summary_lines.append(line)
+
+    elif choice == "3":
+        fa_files = sorted(
+            p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() in (".fasta", ".fa", ".fna")
+        )
+        if not fa_files and (work_dir / "fasta").is_dir():
+            fa_files = sorted(
+                p
+                for p in (work_dir / "fasta").iterdir()
+                if p.is_file() and p.suffix.lower() in (".fasta", ".fa", ".fna")
+            )
+        if not fa_files:
+            print("[!] Klasörde (veya fasta/ alt klasöründe) .fasta/.fa/.fna dosyası yok.")
+            return
+        for i, p in enumerate(fa_files, 1):
+            rel = p.relative_to(work_dir)
+            print(f"  {i:>2}. {rel}")
+        sel = input("Seçim ('hepsi' veya numara/aralık): ").strip()
+        try:
+            indices = parse_multi_selection(sel, len(fa_files))
+        except ValueError as exc:
+            print(f"[!] {exc}")
+            return
+        if not indices:
+            return
+        dq_raw = input("Varsayılan Phred kalite skoru (default_q) [40]: ").strip()
+        default_q = int(dq_raw) if dq_raw else 40
+        summary_lines.append(f"Dönüşüm: .fasta -> fastq/ (default_q={default_q})")
+        summary_lines.append("-" * 78)
+        for idx in indices:
+            src = fa_files[idx]
+            out = fasta_to_fastq(src, default_q=default_q)
+            line = f"  [+] {src.relative_to(work_dir)} -> fastq/{out.name}"
+            print(line)
+            summary_lines.append(line)
+    else:
+        print("[!] Geçersiz seçim.")
+        return
+
+    summary_lines.append("=" * 78)
+    prompt_save_txt("\n".join(summary_lines) + "\n", work_dir, "format_donusum_ozeti.txt")
+
+
+_BLAST_FASTA_EXTS = (".fasta", ".fas", ".fa", ".fna")
+_BLAST_FASTQ_EXTS = (".fastq", ".fq")
+_BLAST_ALL_EXTS = (".ab1",) + _BLAST_FASTQ_EXTS + _BLAST_FASTA_EXTS
+
+
+def _scan_blast_candidates(work_dir: Path) -> List[Path]:
+    """Scan work_dir and standard subfolders for .ab1, .fastq/.fq, and .fasta/.fas/.fa files."""
+    search_dirs = [
+        work_dir,
+        work_dir / "fasta",
+        work_dir / "base_recall",
+        work_dir / "base_recall" / "fasta",
+    ]
+    seen: set[Path] = set()
+    candidates: List[Path] = []
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if p.is_file() and p.suffix.lower() in _BLAST_ALL_EXTS:
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    candidates.append(p)
+    return candidates
+
+
+def _find_matching_qc_source(fasta_path: Path, work_dir: Path) -> Optional[Path]:
+    """Find a matching .ab1 or .fastq/.fq file for a FASTA file to attach real QC metrics."""
+    stem = fasta_path.stem
+    if stem.endswith("_recalled"):
+        stems = [stem, stem[:-9]]
+    else:
+        stems = [stem, f"{stem}_recalled"]
+
+    search_dirs = [
+        fasta_path.parent,
+        work_dir,
+        work_dir / "fastq",
+        work_dir / "base_recall",
+        work_dir / "base_recall" / "fastq",
+    ]
+    for s in stems:
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            for ext in (".ab1", ".fastq", ".fq"):
+                cand = d / f"{s}{ext}"
+                if cand.is_file():
+                    return cand
+    return None
+
+
+def _extract_samples_and_qc(
+    selected_files: Sequence[Path],
+    work_dir: Path,
+    th: Optional[QCThresholds] = None,
+) -> Tuple[List[Tuple[str, str]], Dict[str, SampleQC]]:
+    """Extract (sample_name, sequence) pairs and matching SampleQC metrics for selected files."""
+    samples: List[Tuple[str, str]] = []
+    qc_map: Dict[str, SampleQC] = {}
+
+    for p in selected_files:
+        ext = p.suffix.lower()
+        if ext == ".ab1":
+            rec = read_ab1(p)
+            name = p.stem
+            samples.append((name, rec.sequence))
+            qc_map[name] = evaluate_sample(p, thresholds=th)
+        elif ext in _BLAST_FASTQ_EXTS:
+            records = list(SeqIO.parse(str(p), "fastq"))
+            for idx, seq_rec in enumerate(records):
+                name = seq_rec.id or p.stem
+                samples.append((name, str(seq_rec.seq)))
+                if idx == 0:
+                    qc_map[name] = evaluate_sample(p, thresholds=th)
+        else:
+            qc_src = _find_matching_qc_source(p, work_dir)
+            matched_qc = evaluate_sample(qc_src, thresholds=th) if qc_src is not None else None
+            for seq_rec in SeqIO.parse(str(p), "fasta"):
+                name = seq_rec.id or p.stem
+                samples.append((name, str(seq_rec.seq)))
+                if matched_qc is not None:
+                    qc_map[name] = matched_qc
+
+    return samples, qc_map
+
+
+def _collect_sequences_for_blast(
+    work_dir: Path,
+    th: Optional[QCThresholds] = None,
+) -> Tuple[List[Tuple[str, str]], Dict[str, SampleQC]]:
+    candidates = _scan_blast_candidates(work_dir)
+    if not candidates:
+        print("[!] Klasörde veya alt klasörlerde .ab1, .fastq veya .fasta dosyası bulunamadı.")
+        return [], {}
+
+    fasta_files = [p for p in candidates if p.suffix.lower() in _BLAST_FASTA_EXTS]
+    ab1_files = [p for p in candidates if p.suffix.lower() == ".ab1"]
+
+    print("\n--- NCBI BLAST Dosya Seçimi ---")
+    print(f"  1  Tüm FASTA dosyaları  ({len(fasta_files)} dosya)")
+    print(f"  2  Tüm AB1 dosyaları    ({len(ab1_files)} dosya)")
+    print(f"  3  Listeden seç         ({len(candidates)} dosya)")
+    print("  0  Geri")
+
+    mode = input("Seçim [3]: ").strip() or "3"
+    if mode == "0":
+        return [], {}
+
+    selected_files: List[Path]
+    if mode == "1":
+        if not fasta_files:
+            print("[!] Klasörde FASTA (.fasta/.fas/.fa) dosyası bulunamadı.")
+            return [], {}
+        selected_files = fasta_files
+    elif mode == "2":
+        if not ab1_files:
+            print("[!] Klasörde .ab1 dosyası bulunamadı.")
+            return [], {}
+        selected_files = ab1_files
+    elif mode == "3":
+        print("\n--- BLAST İçin Dosya Listesi ---")
+        for i, p in enumerate(candidates, 1):
+            try:
+                rel = p.relative_to(work_dir)
+            except ValueError:
+                rel = p
+            print(f"  {i:>2}. {rel}")
+
+        sel = input("Seçim ('hepsi' veya '1,3,5' veya '1-4'): ").strip()
+        try:
+            indices = parse_multi_selection(sel, len(candidates))
+        except ValueError as exc:
+            print(f"[!] {exc}")
+            return [], {}
+        selected_files = [candidates[idx] for idx in indices]
+    else:
+        print("[!] Geçersiz seçim.")
+        return [], {}
+
+    if not selected_files:
+        return [], {}
+
+    return _extract_samples_and_qc(selected_files, work_dir, th=th)
+
+
+def _format_blast_summary(
+    results: Sequence[SampleBlastResult],
+    saved_path: Path,
+    db_key: str,
+    entrez: Optional[str],
+) -> str:
+    ok_cnt = sum(1 for r in results if r.hits)
+    lines: List[str] = [
+        "=" * 96,
+        "SANGER-CLI NCBI BLAST TOP-10 OZETI",
+        f"Veritabanı: {db_key} | Entrez: {entrez or '-'} | Başarılı: {ok_cnt}/{len(results)}",
+        f"Excel Dosyası: {saved_path}",
+        "=" * 96,
+    ]
+    for r in results:
+        if r.mean_qv is not None:
+            cpk = f"{r.clean_peak_pct:.1f}%" if r.clean_peak_pct is not None else "-"
+            lines.append(
+                f"\nÖrnek: {r.sample_name} (Uzunluk: {r.seq_length} bp | Ort. QV: {r.mean_qv:.2f} | "
+                f"Q>=20: {r.q20_pct:.1f}% | CRL20: {r.crl20} bp | Temiz Pik: {cpk} | Durum: {r.qc_status})"
+            )
+        else:
+            lines.append(f"\nÖrnek: {r.sample_name} (Uzunluk: {r.seq_length} bp)")
+        if r.error:
+            lines.append(f"  [!] Hata: {r.error}")
+            continue
+        if not r.hits:
+            lines.append("  [-] Eşleşme bulunamadı.")
+            continue
+        lines.append(
+            f"  {'#':>2}  {'Tür / Tanım':<40} {'Sus/Strain':<16} {'Id%':>6} {'E-val':>10} {'BitScr':>7} {'Acc':<12}"
+        )
+        lines.append("  " + "-" * 94)
+        for h in r.hits[:10]:
+            sp = h.species if len(h.species) <= 40 else h.species[:37] + "..."
+            st = (h.strain or "-")
+            if len(st) > 16:
+                st = st[:13] + "..."
+            lines.append(
+                f"  {h.rank:>2}  {sp:<40} {st:<16} {h.identity_pct:>6.2f} "
+                f"{h.evalue:>10} {h.bit_score:>7.1f} {h.accession:<12}"
+            )
+    lines.append("\n" + "=" * 96)
+    return "\n".join(lines) + "\n"
+
+
+def _prompt_saved_local_db(provider: str) -> str:
+    """Prompt for a local FASTA/BLAST DB path, reusing and optionally saving to config.json."""
+    saved = get_saved_db_path(provider)
+    if saved:
+        print(t("blast.menu.saved_path", path=saved))
+        entered = input(t("blast.menu.db_path_prompt", default=saved)).strip()
+        chosen = entered or saved
+    else:
+        chosen = input(t("blast.menu.db_path_req")).strip()
+
+    if chosen and chosen != saved:
+        ans = input(t("blast.menu.save_cfg")).strip().lower()
+        if ans in ("", "e", "evet", "y", "yes"):
+            save_db_path(provider, chosen)
+    return chosen
+
+
+def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
+    samples, qc_map = _collect_sequences_for_blast(work_dir, th=th)
+    if not samples:
+        return
+
+    all_providers = get_all_providers()
+    print(t("blast.menu.provider_title"))
+    for i, spec in enumerate(all_providers, 1):
+        print(f"  {i}. {get_provider_label(spec.key)} ({get_provider_description(spec.key)})")
+
+    prov_choice = input(t("blast.menu.provider_prompt")).strip() or "1"
+    try:
+        spec = all_providers[int(prov_choice) - 1]
+    except (ValueError, IndexError):
+        spec = all_providers[0]
+
+    provider = spec.key
+    prov_label = get_provider_label(provider)
+    db_key = spec.default_db
+    entrez: Optional[str] = None
+    db_path: Optional[str] = None
+    api_key: Optional[str] = None
+
+    if provider == "ncbi":
+        print(t("blast.menu.subdb_title", provider=prov_label))
+        db_keys = list(SUPPORTED_DATABASES.keys())
+        for i, k in enumerate(db_keys, 1):
+            db_id, desc = SUPPORTED_DATABASES[k]
+            print(f"  {i}. {k} ({db_id}) - {desc}")
+
+        db_choice = input(t("blast.menu.subdb_prompt")).strip() or "1"
+        try:
+            db_key = db_keys[int(db_choice) - 1]
+        except (ValueError, IndexError):
+            db_key = "nt"
+
+        print("\n--- Organizma Filtresi (Opsiyonel Entrez) ---")
+        print("  1. Yok (Tüm organizmalar)")
+        print("  2. Fungi[Organism]")
+        print("  3. Bacteria[Organism]")
+        print("  4. Özel Entrez sorgusu gir")
+        org_choice = input("Seçiminiz [1]: ").strip() or "1"
+        if org_choice == "2":
+            entrez = "Fungi[Organism]"
+        elif org_choice == "3":
+            entrez = "Bacteria[Organism]"
+        elif org_choice == "4":
+            entrez = input("Entrez filtresi: ").strip() or None
+    elif provider in ("bold", "ebi", "ddbj"):
+        print(t("blast.menu.subdb_title", provider=prov_label))
+        for i, sub_db in enumerate(spec.sub_dbs, 1):
+            print(f"  {i}. {sub_db}")
+        db_choice = input(t("blast.menu.subdb_prompt")).strip() or "1"
+        try:
+            db_key = spec.sub_dbs[int(db_choice) - 1]
+        except (ValueError, IndexError):
+            db_key = spec.default_db
+    elif spec.is_custom:
+        db_path = spec.db_path or None
+        if not db_path and not spec.api_url:
+            db_path = _prompt_saved_local_db(provider)
+            if not db_path:
+                print(t("settings.db.path_or_url_req"))
+                return
+    elif provider in ("unite", "silva", "gtdb"):
+        db_path = _prompt_saved_local_db(provider)
+        if not db_path:
+            print("[!] Veritabanı yolu boş olamaz.")
+            return
+    elif provider == "ezbiocloud":
+        print(t("blast.menu.ez_mode_title"))
+        print(t("blast.menu.ez_mode_api"))
+        print(t("blast.menu.ez_mode_local"))
+        ez_mode = input(t("cli.menu.prompt")).strip() or "1"
+        if ez_mode == "2":
+            db_path = _prompt_saved_local_db("ezbiocloud")
+            if not db_path:
+                print("[!] Veritabanı yolu boş olamaz.")
+                return
+        else:
+            saved_key = get_saved_api_key("ezbiocloud")
+            if saved_key:
+                masked = saved_key[:4] + "..." if len(saved_key) > 6 else "***"
+                entered = input(t("blast.menu.api_key_prompt", default=masked)).strip()
+                api_key = entered or saved_key
+            else:
+                api_key = input(t("blast.menu.api_key_req")).strip()
+            if api_key and api_key != saved_key:
+                ans = input(t("blast.menu.save_cfg")).strip().lower()
+                if ans in ("", "e", "evet", "y", "yes"):
+                    save_api_key("ezbiocloud", api_key)
+
+    hits_raw = input(t("blast.menu.hits_prompt")).strip()
+    try:
+        hitlist_size = max(1, int(hits_raw)) if hits_raw else 10
+    except ValueError:
+        hitlist_size = 10
+
+    default_xlsx = "blast_sonuclari.xlsx"
+    out_name = input(t("blast.menu.out_xlsx")).strip() or default_xlsx
+    out_xlsx = work_dir / out_name
+
+    effective_workers = compute_workers(provider, len(samples))
+    print(
+        t(
+            "blast.menu.starting",
+            count=len(samples),
+            provider=prov_label,
+            db=db_key,
+            workers=effective_workers,
+        )
+    )
+
+    def _cb(idx: int, total: int, name: str) -> None:
+        print(t("blast.menu.querying", idx=idx, total=total, name=name))
+
+    results, saved_path = run_blast_batch(
+        samples,
+        out_xlsx=out_xlsx,
+        database=db_key,
+        entrez_query=entrez,
+        hitlist_size=hitlist_size,
+        progress_cb=_cb,
+        qc_map=qc_map,
+        provider=provider,
+        db_path=db_path,
+        api_key=api_key,
+        workers=effective_workers,
+    )
+    summary_text = _format_blast_summary(results, saved_path, f"{prov_label} ({db_key})", entrez)
+    print("\n" + summary_text)
+    prompt_save_txt(summary_text, work_dir, "blast_top10_ozeti.txt")
+
+
+def _menu_qc_settings(work_dir: Path, th: QCThresholds) -> Path:
+    print("\n--- Ayarlar ---")
+    print("  1  QC Eşik Değerlerini Düzenle")
+    print("  2  Çalışma Klasörünü Değiştir")
+    print("  0  Geri")
+    choice = input("Seçim: ").strip()
+
+    if choice == "1":
+        try:
+            v = input(f"Min Uzunluk (bp) [{th.min_len}]: ").strip()
+            if v:
+                th.min_len = int(v)
+            v = input(f"Min Mean QV [{th.min_mean_qv}]: ").strip()
+            if v:
+                th.min_mean_qv = float(v)
+            v = input(f"Min Q20% [{th.min_q20_pct}]: ").strip()
+            if v:
+                th.min_q20_pct = float(v)
+            v = input(f"Min CRL20 (bp) [{th.min_crl20}]: ").strip()
+            if v:
+                th.min_crl20 = int(v)
+            print("[+] QC eşikleri güncellendi.")
+        except ValueError:
+            print("[!] Geçersiz sayısal değer.")
+    elif choice == "2":
+        new_dir = input("Yeni klasör yolu: ").strip()
+        if new_dir:
+            cand = _resolve_target_dir(work_dir, new_dir)
+            if cand is not None:
+                return cand
+            print(t("nav.cd.not_found", raw=new_dir))
+    return work_dir
+
+
+def _parse_subdir_token(token: str, subdirs: Sequence[Path]) -> Optional[Path]:
+    """Parse 'd1', 'D1', or '1' into the matching subdirectory Path, or None."""
+    cleaned = token.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned.startswith("d"):
+        cleaned = cleaned[1:].strip()
+    try:
+        idx = int(cleaned) - 1
+    except ValueError:
+        return None
+    if 0 <= idx < len(subdirs):
+        return subdirs[idx]
+    return None
+
+
+def _handle_cd_shortcut(current_dir: Path, raw_cmd: str) -> Path:
+    """Handle 'cd' or 'cd <path>' shortcut, returning the updated directory."""
+    arg = raw_cmd[2:].strip()
+    if not arg:
+        home = Path.home().resolve()
+        if home.is_dir():
+            print(t("nav.cd.changed", path=home))
+            return home
+        return current_dir
+    target = _resolve_target_dir(current_dir, arg)
+    if target is not None:
+        print(t("nav.cd.changed", path=target))
+        return target
+    print(t("nav.cd.not_found", raw=arg))
+    return current_dir
+
+
+def _menu_folder_explorer(work_dir: Path) -> Path:
+    """Interactive folder explorer allowing inspection and directory navigation."""
+    current_dir = work_dir.resolve()
+    show_hidden = False
+
+    while True:
+        print(t("nav.explorer.title", path=current_dir))
+        subdirs, _ = _print_directory_listing(current_dir, show_hidden=show_hidden)
+        state_label = t("nav.state.shown" if show_hidden else "nav.state.hidden")
+
+        print()
+        print(t("nav.explorer.menu.1"))
+        print(t("nav.explorer.menu.2"))
+        print(t("nav.explorer.menu.3"))
+        print(t("nav.explorer.menu.4"))
+        print(t("nav.explorer.menu.5"))
+        print(t("nav.explorer.menu.6", state=state_label))
+        print(t("nav.explorer.menu.0"))
+
+        choice = input(t("cli.menu.prompt")).strip()
+        lower = choice.lower()
+
+        if choice == "0":
+            return current_dir
+        elif choice == "1":
+            if not subdirs:
+                print(t("nav.explorer.no_subdirs_to_enter"))
+                continue
+            sel = input(t("nav.explorer.subdir_prompt")).strip()
+            if not sel:
+                continue
+            target = _parse_subdir_token(sel, subdirs)
+            if target is not None and target.is_dir():
+                try:
+                    current_dir = target.resolve()
+                except OSError:
+                    print(t("nav.explorer.perm_error", path=target))
+            else:
+                print(t("nav.explorer.invalid_subdir"))
+        elif lower.startswith("d") and len(lower) > 1 and lower[1:].isdigit():
+            target = _parse_subdir_token(lower, subdirs)
+            if target is not None and target.is_dir():
+                current_dir = target.resolve()
+            else:
+                print(t("nav.explorer.invalid_subdir"))
+        elif choice == "2" or choice == "..":
+            parent = current_dir.parent
+            if parent == current_dir:
+                print(t("nav.cd.at_root", path=current_dir))
+            else:
+                current_dir = parent
+                print(t("nav.cd.changed", path=current_dir))
+        elif choice == "3":
+            raw_path = input(t("nav.explorer.path_prompt")).strip()
+            if not raw_path:
+                continue
+            target = _resolve_target_dir(current_dir, raw_path)
+            if target is not None:
+                current_dir = target
+                print(t("nav.cd.changed", path=current_dir))
+            else:
+                print(t("nav.cd.not_found", raw=raw_path))
+        elif choice == "4" or choice == "~":
+            home = Path.home().resolve()
+            if home.is_dir():
+                current_dir = home
+                print(t("nav.cd.changed", path=current_dir))
+        elif choice == "5":
+            raw_name = input(t("nav.explorer.mkdir_prompt")).strip()
+            if not raw_name:
+                print(t("nav.explorer.mkdir_empty"))
+                continue
+            cleaned_name = raw_name
+            if len(cleaned_name) >= 2 and cleaned_name[0] == cleaned_name[-1] and cleaned_name[0] in ("'", '"'):
+                cleaned_name = cleaned_name[1:-1].strip()
+            new_path = Path(os.path.expanduser(cleaned_name))
+            if not new_path.is_absolute():
+                new_path = current_dir / new_path
+            try:
+                new_path.mkdir(parents=True, exist_ok=False)
+                resolved_new = new_path.resolve()
+                print(t("nav.explorer.mkdir_created", path=resolved_new))
+                enter_ans = input(t("nav.explorer.mkdir_enter_prompt")).strip().lower()
+                if enter_ans in ("", "e", "evet", "y", "yes"):
+                    current_dir = resolved_new
+            except FileExistsError:
+                print(t("nav.explorer.mkdir_exists", path=new_path))
+            except OSError as exc:
+                print(t("nav.explorer.mkdir_error", err=str(exc), path=new_path))
+        elif choice == "6":
+            show_hidden = not show_hidden
+            new_state = t("nav.state.shown" if show_hidden else "nav.state.hidden")
+            print(t("nav.explorer.hidden_toggled", state=new_state))
+        elif lower == "cd" or lower.startswith("cd "):
+            current_dir = _handle_cd_shortcut(current_dir, choice)
+        else:
+            print(t("nav.explorer.invalid"))
+
+
+def _menu_settings() -> None:
+    """Interactive Settings menu for language selection and custom BLAST databases."""
+    while True:
+        print(t("settings.menu.title"))
+        print(t("settings.menu.1"))
+        print(t("settings.menu.2"))
+        print(t("settings.menu.3"))
+        print(t("settings.menu.back"))
+        choice = input(t("cli.menu.prompt")).strip()
+
+        if choice in ("0", "4"):
+            return
+        if choice == "1":
+            chosen = prompt_language_selection()
+            print(t("cli.lang.changed", lang=chosen))
+        elif choice == "2":
+            name = input(t("settings.db.name_prompt")).strip()
+            if not name:
+                print(t("settings.db.name_empty"))
+                continue
+            desc = input(t("settings.db.desc_prompt")).strip()
+            db_path = input(t("settings.db.path_prompt")).strip()
+            api_url = ""
+            if not db_path:
+                api_url = input(t("settings.db.url_prompt")).strip()
+            if not db_path and not api_url:
+                print(t("settings.db.path_or_url_req"))
+                continue
+            entry = add_custom_database(
+                name=name,
+                description=desc,
+                db_path=db_path,
+                api_url=api_url,
+            )
+            print(t("settings.db.added", name=entry["name"], db_id=entry["id"]))
+        elif choice == "3":
+            customs = load_custom_databases()
+            if not customs:
+                print(t("settings.db.none"))
+                continue
+            print(t("settings.db.list_title"))
+            for idx, entry in enumerate(customs, 1):
+                desc_part = f" ({entry['description']})" if entry["description"] else ""
+                loc = (
+                    f"{t('settings.db.path_label')}: {entry['db_path']}"
+                    if entry["db_path"]
+                    else f"{t('settings.db.url_label')}: {entry['api_url']}"
+                )
+                print(f"  {idx}. {entry['name']}{desc_part} [{entry['id']}] — {loc}")
+            sel = input(t("settings.db.remove_prompt")).strip()
+            if not sel or sel == "0":
+                continue
+            try:
+                idx = int(sel) - 1
+                if idx < 0 or idx >= len(customs):
+                    raise IndexError
+                target = customs[idx]
+                remove_custom_database(target["id"])
+                print(t("settings.db.removed", name=target["name"], db_id=target["id"]))
+            except (ValueError, IndexError):
+                print(t("settings.db.invalid_choice"))
+        else:
+            print(t("settings.menu.invalid"))
+
+
+def run_interactive(work_dir: Path) -> int:
+    """Launch the interactive Turkish CLI menu."""
+    thresholds = QCThresholds()
+    recall_params = RecallParams()
+
+    while True:
+        _print_header(work_dir, thresholds)
+        print(t("cli.menu.1"))
+        print(t("cli.menu.h"))
+        print(t("cli.menu.2"))
+        print(t("cli.menu.3"))
+        print(t("cli.menu.4"))
+        print(t("cli.menu.5"))
+        print(t("cli.menu.6"))
+        print(t("cli.menu.7"))
+        print(t("cli.menu.help"))
+        print(t("cli.menu.exit"))
+        print(t("cli.menu.shortcuts"))
+        print("-" * 78)
+
+        choice = input(t("cli.menu.prompt")).strip()
+        lower = choice.lower()
+        if choice == "0":
+            print(t("cli.menu.bye"))
+            return 0
+        elif choice == "1":
+            _menu_qc(work_dir, thresholds)
+        elif lower == "h":
+            _quick_folder_qc(work_dir, thresholds)
+        elif choice == "2":
+            _menu_recall(work_dir, thresholds, recall_params)
+        elif choice == "3":
+            _menu_convert(work_dir)
+        elif choice == "4":
+            _menu_blast(work_dir, thresholds)
+        elif choice == "5":
+            work_dir = _menu_qc_settings(work_dir, thresholds)
+        elif choice == "6":
+            _menu_settings()
+        elif choice == "7":
+            work_dir = _menu_folder_explorer(work_dir)
+        elif lower in ("ls", "dir"):
+            _print_directory_listing(work_dir, show_hidden=False)
+        elif choice == "..":
+            parent = work_dir.parent
+            if parent == work_dir:
+                print(t("nav.cd.at_root", path=work_dir))
+            else:
+                work_dir = parent
+                print(t("nav.cd.changed", path=work_dir))
+        elif lower == "cd" or lower.startswith("cd "):
+            work_dir = _handle_cd_shortcut(work_dir, choice)
+        elif lower in ("?", "help", "yardim", "yardım"):
+            _print_interactive_help()
+        else:
+            print(t("cli.menu.invalid"))
+
+
+_SUBCOMMANDS = frozenset({"qc", "recall", "convert", "blast"})
+
+_MAIN_EPILOG = """\
+Alt Komutlar:
+  qc        Kalite kontrol analizi (.ab1 / .fastq) ve rapor üretimi
+  recall    İz bazlı base re-calling (base_recall/ çıktıları)
+  convert   Toplu veya tekli format dönüşümü (ab12fasta, ab12fastq, fasta2fastq)
+  blast     NCBI BLAST sorgusu ve Top-10 Excel (.xlsx) raporu
+
+Etkileşimli Mod:
+  sanger-cli                     Mevcut klasörde etkileşimli menüyü açar
+  sanger-cli /veri/klasoru       Belirtilen klasörde etkileşimli menüyü açar
+
+Örnekler:
+  sanger-cli qc -d ./ornekler --min-qv 25
+  sanger-cli qc ornek1.ab1 ornek2.fastq --no-txt
+  sanger-cli recall bozuk.ab1 --mode full_trace --curv-weight 2.0
+  sanger-cli convert ab12fasta -d ./ornekler --min-q 20
+  sanger-cli blast -d ./ornekler --db its_refseq_fungi --hits 10 -o sonuc.xlsx
+
+Alt komut ayrıntıları için:
+  sanger-cli <komut> --help   (ör: sanger-cli qc --help)
+"""
+
+
+def _resolve_input_files(raw_files: Sequence[str], work_dir: Path) -> Optional[List[Path]]:
+    """Resolve user-supplied file paths against CWD or work_dir."""
+    resolved: List[Path] = []
+    for raw_f in raw_files:
+        cand = Path(raw_f).expanduser()
+        if not cand.is_file():
+            cand = work_dir / raw_f
+        if not cand.is_file():
+            print(f"[!] Dosya bulunamadı: {raw_f}", file=sys.stderr)
+            return None
+        resolved.append(cand.resolve())
+    return resolved
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build top-level parser supporting interactive mode, --help overview, and legacy flags."""
+    parser = argparse.ArgumentParser(
+        prog="sanger-cli",
+        usage="sanger-cli [KOMUT | KLASÖR] [SEÇENEKLER]",
+        description=t("cli.parser.desc"),
+        epilog=t("cli.epilog"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "target_dir",
+        nargs="?",
+        default=None,
+        metavar="DIR",
+        help=t("cli.parser.dir_help"),
+    )
+    parser.add_argument("--lang", choices=["tr", "en"], default=None, help=t("cli.arg.lang_help"))
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+    legacy = parser.add_argument_group(
+        "Geriye Dönük Uyumlu Bayraklar",
+        "Klasik bayrak tabanlı kullanım (alt komutlar önerilir).",
+    )
+    legacy.add_argument("--dir", dest="dir_flag", default=None, metavar="DIR", help="Çalışma klasörü yolu")
+    legacy.add_argument(
+        "--qc",
+        action="store_true",
+        help="Klasördeki tüm .ab1 ve .fastq/.fq dosyaları için QC raporu üret",
+    )
+    legacy.add_argument(
+        "--qc-files",
+        nargs="+",
+        default=None,
+        metavar="FILE",
+        help="Belirtilen .ab1 / .fastq / .fq dosyaları için QC analizi yap",
+    )
+    legacy.add_argument(
+        "--convert",
+        choices=["ab1_to_fasta", "ab1_to_fastq", "fasta_to_fastq"],
+        default=None,
+        help="Klasördeki dosyalar için toplu format dönüşümü yap",
+    )
+    legacy.add_argument("--min-q", type=int, default=0, metavar="N", help="ab1_to_fasta için minimum kalite eşiği")
+    legacy.add_argument("--default-q", type=int, default=40, metavar="N", help="fasta_to_fastq için varsayılan Phred")
+    legacy.add_argument("--blast", action="store_true", help="Klasördeki dosyaları BLAST ile sorgula")
+    legacy.add_argument("--provider", choices=[s.key for s in get_all_providers()], default="ncbi", help=t("cli.parser.provider_help"))
+    legacy.add_argument("--db", default=None, help=t("cli.parser.db_help"))
+    legacy.add_argument("--db-path", default=None, metavar="PATH", help=t("cli.parser.db_path_help"))
+    legacy.add_argument("--api-key", default=None, metavar="KEY", help=t("cli.parser.api_key_help"))
+    legacy.add_argument("--workers", type=int, default=None, metavar="N", help=t("cli.parser.workers_help"))
+    legacy.add_argument("--entrez", default=None, metavar="QUERY", help="Opsiyonel NCBI Entrez filtresi")
+    legacy.add_argument("--hits", type=int, default=10, metavar="N", help="Örnek başına maksimum BLAST eşleşmesi")
+    legacy.add_argument(
+        "-o",
+        "--out",
+        "--out-xlsx",
+        dest="out_xlsx",
+        default="blast_sonuclari.xlsx",
+        metavar="OUT_XLSX",
+        help="BLAST Excel çıktı dosyası (varsayılan: blast_sonuclari.xlsx)",
+    )
+    return parser
+
+
+def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
+    """Build standard subcommand parsers (qc, recall, convert, blast) with rich Turkish --help."""
+    parser = argparse.ArgumentParser(
+        prog="sanger-cli",
+        description="Sanger (.ab1) ve FASTQ biyoinformatik CLI alt komutları.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="KOMUT")
+
+    # --- qc ---
+    p_qc = subparsers.add_parser(
+        "qc",
+        help="Kalite kontrol analizi (.ab1 / .fastq)",
+        description="Sanger (.ab1) ve FASTQ (.fastq/.fq) dosyaları için kalite kontrol (QC) analizi yapar.",
+        epilog=(
+            "Örnekler:\n"
+            "  sanger-cli qc -d ./ornekler\n"
+            "  sanger-cli qc ornek1.ab1 ornek2.fastq --min-qv 25 --min-len 300\n"
+            "  sanger-cli qc -d ./ornekler --no-txt\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_qc.add_argument(
+        "files",
+        nargs="*",
+        metavar="FILE",
+        help="Analiz edilecek .ab1 / .fastq / .fq dosyaları (boş ise klasördeki tümü)",
+    )
+    p_qc.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_qc.add_argument("--min-len", type=int, default=200, metavar="N", help="Minimum dizi uzunluğu bp (varsayılan: 200)")
+    p_qc.add_argument("--min-qv", type=float, default=20.0, metavar="F", help="Minimum ortalama QV (varsayılan: 20.0)")
+    p_qc.add_argument("--min-q20", type=float, default=50.0, metavar="F", help="Minimum Q20 yüzdesi (varsayılan: 50.0)")
+    p_qc.add_argument("--min-crl", type=int, default=150, metavar="N", help="Minimum CRL20 uzunluğu bp (varsayılan: 150)")
+    p_qc.add_argument("--no-txt", action="store_true", help="Standart .txt QC raporlarını diske yazma")
+
+    # --- recall ---
+    p_recall = subparsers.add_parser(
+        "recall",
+        help="İz bazlı base re-calling (base_recall/)",
+        description="Kromatogram izlerinden phase-tracking + 2. türev tabanlı base re-calling uygular.",
+        epilog=(
+            "Örnekler:\n"
+            "  sanger-cli recall E12.ab1\n"
+            "  sanger-cli recall E12.ab1 B12.ab1 --mode full_trace --curv-weight 2.0\n"
+            "  sanger-cli recall E12.ab1 --spacing 11.5 --min-amp 25 -o ./cikti_recall\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_recall.add_argument("files", nargs="+", metavar="FILE", help="Base recall uygulanacak .ab1 dosyaları")
+    p_recall.add_argument(
+        "--mode",
+        choices=["after_last_called", "full_trace"],
+        default="after_last_called",
+        help="Başlangıç modu (varsayılan: after_last_called)",
+    )
+    p_recall.add_argument(
+        "--spacing",
+        type=float,
+        default=0.0,
+        metavar="F",
+        help="Hedef baz aralığı (0.0 = PLOC medyanından otomatik)",
+    )
+    p_recall.add_argument("--min-spacing", type=float, default=10.5, metavar="F", help="Minimum baz aralığı (varsayılan: 10.5)")
+    p_recall.add_argument("--max-spacing", type=float, default=12.8, metavar="F", help="Maksimum baz aralığı (varsayılan: 12.8)")
+    p_recall.add_argument("--curv-weight", type=float, default=1.5, metavar="F", help="2. türev eğrilik ağırlığı (varsayılan: 1.5)")
+    p_recall.add_argument("--min-amp", type=int, default=20, metavar="N", help="Minimum pik genliği (varsayılan: 20)")
+    p_recall.add_argument("-o", "--out-dir", default=None, metavar="OUT_DIR", help="Özel çıktı klasörü (varsayılan: base_recall/)")
+
+    # --- convert ---
+    p_conv = subparsers.add_parser(
+        "convert",
+        help="Format dönüşümü (ab12fasta, ab12fastq, fasta2fastq)",
+        description="AB1, FASTA ve FASTQ formatları arasında tekli veya toplu dönüşüm yapar.",
+        epilog=(
+            "Örnekler:\n"
+            "  sanger-cli convert ab12fasta -d ./ornekler --min-q 20\n"
+            "  sanger-cli convert ab12fastq ornek1.ab1 ornek2.ab1\n"
+            "  sanger-cli convert fasta2fastq -d ./ornekler --default-q 35\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_conv.add_argument(
+        "action",
+        choices=["ab12fasta", "ab12fastq", "fasta2fastq"],
+        help="Dönüşüm türü",
+    )
+    p_conv.add_argument(
+        "files",
+        nargs="*",
+        metavar="FILE",
+        help="Dönüştürülecek dosyalar (boş ise klasördeki tüm uygun dosyalar)",
+    )
+    p_conv.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_conv.add_argument("--min-q", type=int, default=0, metavar="N", help="ab12fasta minimum kalite kırpma eşiği (varsayılan: 0)")
+    p_conv.add_argument("--default-q", type=int, default=40, metavar="N", help="fasta2fastq varsayılan Phred skoru (varsayılan: 40)")
+
+    # --- blast ---
+    p_blast = subparsers.add_parser(
+        "blast",
+        help="NCBI BLAST sorgusu ve Excel (.xlsx) raporu",
+        description="Seçilen veya klasördeki .ab1/.fastq/.fasta örneklerini NCBI BLAST ile sorgular ve Excel raporu üretir.",
+        epilog=(
+            "Örnekler:\n"
+            "  sanger-cli blast -d ./ornekler --db nt -o blast_sonuclari.xlsx\n"
+            "  sanger-cli blast ornek1.ab1 --db its_refseq_fungi --entrez 'Fungi[Organism]'\n"
+            "  sanger-cli blast -d ./ornekler --db 16S_ribosomal_rna --hits 5\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_blast.add_argument(
+        "files",
+        nargs="*",
+        metavar="FILE",
+        help="Sorgulanacak .ab1 / .fastq / .fasta dosyaları (boş ise klasörden taranır)",
+    )
+    p_blast.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_blast.add_argument(
+        "--provider",
+        choices=[s.key for s in get_all_providers()],
+        default="ncbi",
+        help=t("cli.parser.provider_help"),
+    )
+    p_blast.add_argument(
+        "--db",
+        default=None,
+        help=t("cli.parser.db_help"),
+    )
+    p_blast.add_argument(
+        "--db-path",
+        default=None,
+        metavar="PATH",
+        help=t("cli.parser.db_path_help"),
+    )
+    p_blast.add_argument(
+        "--api-key",
+        default=None,
+        metavar="KEY",
+        help=t("cli.parser.api_key_help"),
+    )
+    p_blast.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        metavar="N",
+        help=t("cli.parser.workers_help"),
+    )
+    p_blast.add_argument("--entrez", default=None, metavar="QUERY", help="Opsiyonel NCBI Entrez filtresi (ör: Fungi[Organism])")
+    p_blast.add_argument("--hits", type=int, default=10, metavar="N", help="Örnek başına maksimum eşleşme (varsayılan: 10)")
+    p_blast.add_argument(
+        "-o",
+        "--out",
+        "--out-xlsx",
+        dest="out_xlsx",
+        default="blast_sonuclari.xlsx",
+        metavar="OUT_XLSX",
+        help="Çıktı Excel dosyası (varsayılan: blast_sonuclari.xlsx)",
+    )
+
+    return dict(subparsers.choices)
+
+
+def _cmd_qc(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+
+    th = QCThresholds(
+        min_len=args.min_len,
+        min_mean_qv=args.min_qv,
+        min_q20_pct=args.min_q20,
+        min_crl20=args.min_crl,
+    )
+    write_txt = not args.no_txt
+
+    if args.files:
+        resolved = _resolve_input_files(args.files, work_dir)
+        if resolved is None:
+            return 1
+        results, reports = analyze_files(resolved, thresholds=th, out_dir=work_dir, write_txt=write_txt)
+    else:
+        results, reports = analyze_directory(work_dir, thresholds=th, write_reports=write_txt, include_fastq=True)
+
+    _print_qc_table(results)
+    if results:
+        passed_cnt = sum(1 for r in results if r.passed)
+        print(f"\nÖzet: Toplam {len(results)} | IYI: {passed_cnt} | KOTU: {len(results) - passed_cnt}")
+    if reports:
+        print(f"[+] Raporlar: {reports[0]} | {reports[1]}")
+    return 0
+
+
+def _cmd_recall(args: argparse.Namespace) -> int:
+    work_dir = Path.cwd().resolve()
+    resolved = _resolve_input_files(args.files, work_dir)
+    if resolved is None:
+        return 1
+
+    params = RecallParams(
+        start_mode=args.mode,
+        target_spacing=args.spacing,
+        min_spacing=args.min_spacing,
+        max_spacing=args.max_spacing,
+        curv_weight=args.curv_weight,
+        min_amp=args.min_amp,
+    )
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+
+    errors = 0
+    for src in resolved:
+        try:
+            res = recall_ab1(src, params=params, out_dir=out_dir)
+            print(
+                f"[+] {src.name}: {res.original_len} bp -> {res.recalled_len} bp "
+                f"(+{res.rescued_len} baz, spacing={res.estimated_spacing})"
+            )
+            print(f"    -> {res.recalled_ab1}")
+            print(f"    -> {res.recalled_fasta}")
+            print(f"    -> {res.recalled_fastq}")
+            if res.rescued_fasta:
+                print(f"    -> {res.rescued_fasta}")
+        except Exception as exc:
+            print(f"[!] {src.name} hata: {exc}", file=sys.stderr)
+            errors += 1
+    return 1 if errors else 0
+
+
+def _cmd_convert(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+
+    if args.files:
+        resolved = _resolve_input_files(args.files, work_dir)
+        if resolved is None:
+            return 1
+        outs: List[Path] = []
+        for src in resolved:
+            if args.action == "ab12fasta":
+                out = ab1_to_fasta(src, min_q=args.min_q)
+            elif args.action == "ab12fastq":
+                out = ab1_to_fastq(src)
+            else:
+                out = fasta_to_fastq(src, default_q=args.default_q)
+            print(f"[+] {src.name} -> {out}")
+            outs.append(out)
+        print(f"[+] Toplam {len(outs)} dosya dönüştürüldü.")
+        return 0
+
+    if args.action == "ab12fasta":
+        outs = batch_ab1_to_fasta(work_dir, min_q=args.min_q)
+        dest_label = work_dir / "fasta"
+    elif args.action == "ab12fastq":
+        outs = batch_ab1_to_fastq(work_dir)
+        dest_label = work_dir / "fastq"
+    else:
+        outs = batch_fasta_to_fastq(work_dir, default_q=args.default_q)
+        dest_label = work_dir / "fastq"
+
+    print(f"[+] {len(outs)} dosya dönüştürüldü -> {dest_label}")
+    return 0
+
+
+def _cmd_blast(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+
+    if args.files:
+        target_files = _resolve_input_files(args.files, work_dir)
+        if target_files is None:
+            return 1
+    else:
+        ab1_files = sorted(p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ab1")
+        target_files = ab1_files if ab1_files else _scan_blast_candidates(work_dir)
+
+    samples, qc_map = _extract_samples_and_qc(target_files, work_dir)
+    if not samples:
+        print("[!] Sorgulanacak .ab1, .fastq veya .fasta dosyası bulunamadı.", file=sys.stderr)
+        return 1
+
+    out_candidate = Path(args.out_xlsx).expanduser()
+    out_xlsx = out_candidate if out_candidate.is_absolute() else (work_dir / out_candidate)
+
+    _res, path = run_blast_batch(
+        samples,
+        out_xlsx=out_xlsx,
+        database=args.db,
+        entrez_query=args.entrez,
+        hitlist_size=args.hits,
+        progress_cb=lambda i, n, name: print(f"  [{i}/{n}] {name}"),
+        qc_map=qc_map,
+        provider=args.provider,
+        db_path=args.db_path,
+        api_key=args.api_key,
+        workers=args.workers,
+    )
+    print(f"[+] Excel kaydedildi: {path}")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--lang", choices=["tr", "en"], default=None)
+    pre_args, remaining_argv = pre_parser.parse_known_args(raw_argv)
+    init_lang(cli_lang=pre_args.lang)
+
+    if remaining_argv and remaining_argv[0] in _SUBCOMMANDS:
+        cmd = remaining_argv[0]
+        sub_parsers = build_subcommand_parsers()
+        sub_args = sub_parsers[cmd].parse_intermixed_args(remaining_argv[1:])
+        if cmd == "qc":
+            return _cmd_qc(sub_args)
+        if cmd == "recall":
+            return _cmd_recall(sub_args)
+        if cmd == "convert":
+            return _cmd_convert(sub_args)
+        if cmd == "blast":
+            return _cmd_blast(sub_args)
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+
+    raw_dir = args.dir_flag or args.target_dir or "."
+    work_dir = Path(raw_dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(t("cli.err.invalid_dir", work_dir=work_dir), file=sys.stderr)
+        return 1
+
+    if args.qc_files:
+        resolved = _resolve_input_files(args.qc_files, work_dir)
+        if resolved is None:
+            return 1
+        results, reports = analyze_files(resolved, out_dir=work_dir, write_txt=True)
+        _print_qc_table(results)
+        if reports:
+            print(t("cli.msg.reports", r0=reports[0], r1=reports[1]))
+        return 0
+
+    if args.qc:
+        results, reports = analyze_directory(work_dir, write_reports=True, include_fastq=True)
+        _print_qc_table(results)
+        if reports:
+            print(t("cli.msg.reports", r0=reports[0], r1=reports[1]))
+        return 0
+
+    if args.convert:
+        if args.convert == "ab1_to_fasta":
+            outs = batch_ab1_to_fasta(work_dir, min_q=args.min_q)
+            dest_label = work_dir / "fasta"
+        elif args.convert == "ab1_to_fastq":
+            outs = batch_ab1_to_fastq(work_dir)
+            dest_label = work_dir / "fastq"
+        else:
+            outs = batch_fasta_to_fastq(work_dir, default_q=args.default_q)
+            dest_label = work_dir / "fastq"
+        print(t("cli.msg.converted", count=len(outs), dest=dest_label))
+        return 0
+
+    if args.blast:
+        ab1_files = sorted(p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ab1")
+        target_files = ab1_files if ab1_files else _scan_blast_candidates(work_dir)
+        samples, qc_map = _extract_samples_and_qc(target_files, work_dir)
+        if not samples:
+            print(t("cli.err.no_blast_files"))
+            return 1
+        out_candidate = Path(args.out_xlsx).expanduser()
+        out_xlsx = out_candidate if out_candidate.is_absolute() else (work_dir / out_candidate)
+        _res, path = run_blast_batch(
+            samples,
+            out_xlsx=out_xlsx,
+            database=args.db,
+            entrez_query=args.entrez,
+            hitlist_size=args.hits,
+            progress_cb=lambda i, n, name: print(f"  [{i}/{n}] {name}"),
+            qc_map=qc_map,
+            provider=args.provider,
+            db_path=args.db_path,
+            api_key=args.api_key,
+            workers=args.workers,
+        )
+        print(f"[+] Excel kaydedildi: {path}")
+        return 0
+
+    return run_interactive(work_dir)
