@@ -502,6 +502,88 @@ fn search_fasta_batch_py(
     Ok(out.into())
 }
 
+/// Assemble a forward and reverse Sanger read pair into a Phred-weighted consensus.
+#[pyfunction]
+#[pyo3(signature = (fwd_seq, fwd_quals, rev_seq, rev_quals, min_overlap=20, min_identity=0.75))]
+fn assemble_pair_py(
+    py: Python<'_>,
+    fwd_seq: &str,
+    fwd_quals: Vec<u8>,
+    rev_seq: &str,
+    rev_quals: Vec<u8>,
+    min_overlap: usize,
+    min_identity: f64,
+) -> PyResult<PyObject> {
+    let fwd_s = fwd_seq.to_string();
+    let rev_s = rev_seq.to_string();
+    let res = py
+        .allow_threads(|| {
+            sanger_core::align::assemble_forward_reverse(
+                &fwd_s,
+                &fwd_quals,
+                &rev_s,
+                &rev_quals,
+                min_overlap,
+                min_identity,
+            )
+        })
+        .map_err(PyValueError::new_err)?;
+
+    let d = PyDict::new(py);
+    d.set_item("consensus_seq", res.consensus_seq)?;
+    d.set_item(
+        "consensus_quals",
+        res.consensus_quals
+            .iter()
+            .map(|&q| q as i32)
+            .collect::<Vec<i32>>(),
+    )?;
+    d.set_item("overlap_len", res.overlap_len)?;
+    d.set_item("identity_pct", res.identity_pct)?;
+    d.set_item("forward_len", res.forward_len)?;
+    d.set_item("reverse_len", res.reverse_len)?;
+    d.set_item("conflicts", res.conflicts)?;
+    Ok(d.into())
+}
+
+/// Call SNP/INS/DEL variants relative to a reference sequence.
+#[pyfunction]
+#[pyo3(signature = (ref_seq, query_seq, query_quals, p1am=None, p2am=None))]
+fn call_variants_py(
+    py: Python<'_>,
+    ref_seq: &str,
+    query_seq: &str,
+    query_quals: Vec<u8>,
+    p1am: Option<Vec<i32>>,
+    p2am: Option<Vec<i32>>,
+) -> PyResult<PyObject> {
+    let ref_s = ref_seq.to_string();
+    let qry_s = query_seq.to_string();
+    let calls = py.allow_threads(|| {
+        sanger_core::variant::call_variants(
+            &ref_s,
+            &qry_s,
+            &query_quals,
+            p1am.as_deref(),
+            p2am.as_deref(),
+        )
+    });
+
+    let out = PyList::empty(py);
+    for v in calls {
+        let d = PyDict::new(py);
+        d.set_item("pos", v.pos)?;
+        d.set_item("ref_base", v.ref_base)?;
+        d.set_item("alt_base", v.alt_base)?;
+        d.set_item("var_type", v.var_type)?;
+        d.set_item("qual", v.qual as i32)?;
+        d.set_item("clean_peak", v.clean_peak)?;
+        d.set_item("support_ratio", v.support_ratio)?;
+        out.append(d)?;
+    }
+    Ok(out.into())
+}
+
 /// Python extension module `sanger_cli._core`.
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -523,5 +605,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(batch_recall_ab1_py, m)?)?;
     m.add_function(wrap_pyfunction!(search_fasta_single_py, m)?)?;
     m.add_function(wrap_pyfunction!(search_fasta_batch_py, m)?)?;
+    m.add_function(wrap_pyfunction!(assemble_pair_py, m)?)?;
+    m.add_function(wrap_pyfunction!(call_variants_py, m)?)?;
     Ok(())
 }

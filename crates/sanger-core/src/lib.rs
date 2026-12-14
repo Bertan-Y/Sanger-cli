@@ -1,11 +1,13 @@
 //! Pure Rust core library for sanger-cli.
 
 pub mod abif;
+pub mod align;
 pub mod fastx;
 pub mod qc;
 pub mod recall;
 pub mod search;
 pub mod trim;
+pub mod variant;
 
 /// Returns the crate version of `sanger-core`.
 pub fn core_version() -> &'static str {
