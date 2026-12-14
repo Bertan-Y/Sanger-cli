@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(fa_recs[0].sequence, "TCGATCGA");
 
         let fq_path = dir.join("out.fastq");
-        batch_ab1_to_fastq(&[ab1_path.clone()], &[fq_path.clone()]).unwrap();
+        batch_ab1_to_fastq(std::slice::from_ref(&ab1_path), std::slice::from_ref(&fq_path)).unwrap();
         let fq_recs = parse_fastq(&fs::read_to_string(&fq_path).unwrap());
         assert_eq!(fq_recs[0].sequence, seq);
         assert_eq!(fq_recs[0].qualities, quals);

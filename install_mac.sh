@@ -3,6 +3,7 @@ set -euo pipefail
 
 # sanger-cli kurulum betigi (macOS Apple Silicon / Intel & Linux)
 # PEP 668 (externally-managed-environment) uyumlu izole venv kurulumu yapar.
+# Pre-built .whl -> Cargo/Rust derlemesi -> Saf Python fallback sirasini izler.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="$HOME/.local/share/sanger-cli-venv"
@@ -58,7 +59,53 @@ fi
 # 3. Paketi ve bagimliliklari kurma
 echo "[3/4] sanger-cli ve bagimliliklari kuruluyor..."
 "$VENV_DIR/bin/python" -m pip install --upgrade pip
-"$VENV_DIR/bin/python" -m pip install --upgrade "$SCRIPT_DIR"
+
+INSTALLED_MODE=""
+
+# 3a. Oncelik: wheels/ veya dist/ icinde pre-built .whl varsa kur
+for wheel_dir in "$SCRIPT_DIR/wheels" "$SCRIPT_DIR/dist"; do
+    if [ -d "$wheel_dir" ] && compgen -G "$wheel_dir"/*.whl >/dev/null 2>&1; then
+        echo "  -> On-derlenmis wheel bulundu ($wheel_dir), kuruluyor..."
+        if "$VENV_DIR/bin/python" -m pip install --upgrade --find-links "$wheel_dir" sanger-cli; then
+            INSTALLED_MODE="wheel"
+            break
+        else
+            echo "  -> Uyari: Wheel kurulumu basarisiz, diger yontemlere geciliyor..."
+        fi
+    fi
+done
+
+# 3b. Cargo/Rust kuruluysa maturin ile Rust uzantili kurulum yap
+if [ -z "$INSTALLED_MODE" ] && command -v cargo >/dev/null 2>&1; then
+    echo "  -> Cargo/Rust bulundu ($(cargo --version)), Rust hizlandirmali kurulum yapiliyor..."
+    "$VENV_DIR/bin/python" -m pip install --upgrade "$SCRIPT_DIR"
+    INSTALLED_MODE="rust-source"
+fi
+
+# 3c. Rust/Cargo yoksa ve wheel bulunamadiysa temiz saf Python fallback kurulumu
+if [ -z "$INSTALLED_MODE" ]; then
+    echo "  -> Cargo/Rust veya uyumlu .whl bulunamadi; saf Python (fallback) kurulumu yapiliyor..."
+    "$VENV_DIR/bin/python" -m pip install --upgrade "openpyxl>=3.1" "requests>=2.28"
+
+    SITE_PACKAGES="$("$VENV_DIR/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+    rm -rf "$SITE_PACKAGES/sanger_cli"
+    cp -R "$SCRIPT_DIR/sanger_cli" "$SITE_PACKAGES/sanger_cli"
+
+    for cmd_name in sanger-cli sangercli; do
+        cat > "$VENV_DIR/bin/$cmd_name" <<EOF
+#!$VENV_DIR/bin/python
+import sys
+from sanger_cli.cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+        chmod +x "$VENV_DIR/bin/$cmd_name"
+    done
+    INSTALLED_MODE="python-fallback"
+fi
+
+echo "  -> Kurulum modu: $INSTALLED_MODE"
 
 # 4. ~/.local/bin altina sembolik baglantilar olusturma
 echo "[4/4] Komut kisayollari olusturuluyor: $BIN_DIR"
@@ -129,5 +176,8 @@ echo "  sanger-cli                      # Etkilesimli menu"
 echo "  sanger-cli qc --help            # Kalite kontrol secenekleri"
 echo "  sanger-cli recall --help        # Base recall secenekleri"
 echo "  sanger-cli convert --help       # Format donusumu (.ab1 -> FASTA/FASTQ)"
+echo "  sanger-cli assemble --help      # Ileri/geri okuma birlestirme"
+echo "  sanger-cli variant --help       # Varyant cagrisi (TSV/VCF/Excel)"
+echo "  sanger-cli report --help        # Interaktif HTML QC raporu"
 echo "  sanger-cli blast --help         # NCBI BLAST ve Excel raporu"
 echo ""
