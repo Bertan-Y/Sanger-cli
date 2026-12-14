@@ -4,6 +4,7 @@ pub mod abif;
 pub mod fastx;
 pub mod qc;
 pub mod recall;
+pub mod search;
 pub mod trim;
 
 /// Returns the crate version of `sanger-core`.

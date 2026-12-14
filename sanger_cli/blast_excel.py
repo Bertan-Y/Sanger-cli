@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import re
+import shutil
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -536,50 +537,98 @@ def run_blast_batch(
     workers: Optional[int] = None,
 ) -> Tuple[List[SampleBlastResult], Path]:
     """Run BLAST/identification for (sample_name, sequence) pairs concurrently and export to Excel."""
-    from .blast_providers import compute_workers, get_provider_spec, query_provider
+    from . import _backend
+    from .blast_providers import (
+        _is_blast_db,
+        compute_workers,
+        get_provider_spec,
+        match_fasta_batch,
+        query_provider,
+    )
 
     prov = (provider or "ncbi").strip().lower()
     spec = get_provider_spec(prov)
     resolved_db = database or (spec.default_db if spec else "nt")
     resolved_db_path = db_path or (spec.db_path if spec and spec.is_custom else None)
     total = len(samples)
-    effective_workers = compute_workers(prov, total, workers=workers)
     ordered_results: List[Optional[SampleBlastResult]] = [None] * total
-    progress_lock = threading.Lock()
-    completed = 0
 
-    def _run_one(idx: int, name: str, seq: str) -> Tuple[int, SampleBlastResult]:
-        nonlocal completed
-        qc = qc_map.get(name) if qc_map else None
+    _fasta_exts = {".fasta", ".fas", ".fa", ".fna", ".gz"}
+    use_rust_fasta_batch = False
+    db_p: Optional[Path] = None
+    if (
+        total > 0
+        and workers is None
+        and prov != "ncbi"
+        and resolved_db_path
+        and _backend.is_rust_active()
+    ):
+        candidate_p = Path(resolved_db_path).expanduser()
+        if (
+            candidate_p.is_file()
+            and candidate_p.suffix.lower() in _fasta_exts
+            and not _is_blast_db(str(candidate_p))
+            and not shutil.which("blastn")
+            and not shutil.which("vsearch")
+        ):
+            use_rust_fasta_batch = True
+            db_p = candidate_p
+
+    if use_rust_fasta_batch and db_p is not None:
         try:
-            if prov == "ncbi":
-                hits = blast_sequence(
-                    seq,
-                    database=resolved_db,
-                    entrez_query=entrez_query,
-                    hitlist_size=hitlist_size,
-                )
-            else:
-                hits = query_provider(
-                    seq,
-                    provider=prov,
-                    database=resolved_db,
-                    entrez_query=entrez_query,
-                    hitlist_size=hitlist_size,
-                    db_path=resolved_db_path,
-                    api_key=api_key,
-                )
-            res = _build_sample_result(name, seq, hits, None, qc)
+            batch_hits = match_fasta_batch(
+                [seq for _, seq in samples],
+                db_p,
+                provider=prov,
+                hitlist_size=hitlist_size,
+            )
+            for idx, ((name, seq), hits) in enumerate(zip(samples, batch_hits)):
+                qc = qc_map.get(name) if qc_map else None
+                ordered_results[idx] = _build_sample_result(name, seq, hits, None, qc)
+                if progress_cb:
+                    progress_cb(idx + 1, total, name)
         except Exception as exc:
-            res = _build_sample_result(name, seq, [], str(exc), qc)
+            for idx, (name, seq) in enumerate(samples):
+                qc = qc_map.get(name) if qc_map else None
+                ordered_results[idx] = _build_sample_result(name, seq, [], str(exc), qc)
+                if progress_cb:
+                    progress_cb(idx + 1, total, name)
+    elif total > 0:
+        effective_workers = compute_workers(prov, total, workers=workers)
+        progress_lock = threading.Lock()
+        completed = 0
 
-        if progress_cb:
-            with progress_lock:
-                completed += 1
-                progress_cb(completed, total, name)
-        return idx, res
+        def _run_one(idx: int, name: str, seq: str) -> Tuple[int, SampleBlastResult]:
+            nonlocal completed
+            qc = qc_map.get(name) if qc_map else None
+            try:
+                if prov == "ncbi":
+                    hits = blast_sequence(
+                        seq,
+                        database=resolved_db,
+                        entrez_query=entrez_query,
+                        hitlist_size=hitlist_size,
+                    )
+                else:
+                    hits = query_provider(
+                        seq,
+                        provider=prov,
+                        database=resolved_db,
+                        entrez_query=entrez_query,
+                        hitlist_size=hitlist_size,
+                        db_path=resolved_db_path,
+                        api_key=api_key,
+                    )
+                res = _build_sample_result(name, seq, hits, None, qc)
+            except Exception as exc:
+                res = _build_sample_result(name, seq, [], str(exc), qc)
 
-    if total > 0:
+            if progress_cb:
+                with progress_lock:
+                    completed += 1
+                    progress_cb(completed, total, name)
+            return idx, res
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
             futures = [
                 executor.submit(_run_one, idx, name, seq)
