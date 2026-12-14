@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from Bio import SeqIO
 
 from . import __version__
+from ._backend import get_backend_name
 from .ab1_io import (
     FASTA_EXTENSIONS,
     ab1_to_fasta,
@@ -1401,7 +1402,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=t("cli.parser.dir_help"),
     )
     parser.add_argument("--lang", choices=["tr", "en"], default=None, help=t("cli.arg.lang_help"))
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__} [{get_backend_name()}]",
+    )
 
     legacy = parser.add_argument_group(
         "Geriye Dönük Uyumlu Bayraklar",
