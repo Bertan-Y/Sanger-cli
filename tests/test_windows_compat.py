@@ -151,3 +151,30 @@ def test_menu_folder_explorer_parent_at_root_is_safe(
     assert result == root.resolve()
     out = capsys.readouterr().out
     assert "Already at root directory" in out
+
+
+def test_install_windows_ps1_launchers_and_github_wheel_fallback() -> None:
+    script_path = Path(__file__).resolve().parent.parent / "install_windows.ps1"
+    content = script_path.read_text(encoding="utf-8")
+
+    # 1. Both .cmd launchers must invoke python -m sanger_cli directly (no .exe lock)
+    assert '`"$VenvPython`" -m sanger_cli %*' in content
+    assert "$VenvExe" not in content
+    assert "sanger-cli.cmd" in content
+    assert "sangercli.cmd" in content
+
+    # 2. GitHub Releases wheel download before pure-Python fallback
+    assert "https://api.github.com/repos/Bertan-Y/Sanger-cli/releases/latest" in content
+    assert "Invoke-RestMethod" in content
+    assert "-TimeoutSec 10" in content
+    assert "win_amd64" in content
+    assert "win32" in content
+    assert "none-any.whl" in content
+    assert '$InstalledMode = "github-wheel"' in content
+    assert '$InstalledMode = "python-fallback"' in content
+    assert content.index("github-wheel") < content.index("python-fallback")
+
+    # 3. Basic balanced brace/paren check
+    assert content.count("{") == content.count("}")
+    assert content.count("(") == content.count(")")
+

@@ -1,6 +1,6 @@
 # sanger-cli kurulum betigi / installer script (Windows 10 / 11)
 # Izole sanal ortam (venv) olusturur ve Kullanici PATH'ine ekler.
-# Pre-built .whl -> Cargo/Rust derlemesi -> Saf Python fallback sirasini izler.
+# Pre-built .whl -> Cargo/Rust derlemesi -> GitHub Releases .whl -> Saf Python fallback sirasini izler.
 
 $ErrorActionPreference = "Stop"
 
@@ -125,7 +125,45 @@ if ([string]::IsNullOrEmpty($InstalledMode)) {
     }
 }
 
-# 3c. Rust/Cargo yoksa ve wheel bulunamadiysa temiz saf Python fallback kurulumu
+# 3c. Cargo/Rust yoksa GitHub Releases'tan uyumlu .whl indirip kur
+if ([string]::IsNullOrEmpty($InstalledMode)) {
+    $ReleaseApiUrl = "https://api.github.com/repos/Bertan-Y/Sanger-cli/releases/latest"
+    $ArchTag = if ([Environment]::Is64BitOperatingSystem) { "win_amd64" } else { "win32" }
+    $WheelUrl = $null
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $Headers = @{
+            "Accept"     = "application/vnd.github+json"
+            "User-Agent" = "sanger-cli-installer"
+        }
+        $Release = Invoke-RestMethod -Uri $ReleaseApiUrl -Headers $Headers -TimeoutSec 10
+        if ($Release -and $Release.assets) {
+            $WheelAssets = @($Release.assets | Where-Object { $_.name -like "*.whl" -and $_.browser_download_url })
+            $SelectedAsset = $WheelAssets | Where-Object { $_.name.ToLowerInvariant().Contains($ArchTag) } | Select-Object -First 1
+            if (-not $SelectedAsset) {
+                $SelectedAsset = $WheelAssets | Where-Object { $_.name.ToLowerInvariant().Contains("none-any.whl") } | Select-Object -First 1
+            }
+            if ($SelectedAsset) {
+                $WheelUrl = $SelectedAsset.browser_download_url
+            }
+        }
+    } catch {
+        $WheelUrl = $null
+    }
+
+    if ($WheelUrl) {
+        Write-Host "  -> GitHub Releases uzerinden uyumlu wheel indiriliyor / Downloading wheel from GitHub Releases..."
+        & $VenvPython -m pip install --upgrade $WheelUrl
+        if ($LASTEXITCODE -eq 0) {
+            $InstalledMode = "github-wheel"
+        } else {
+            Write-Host "  -> Uyari: GitHub wheel kurulumu basarisiz, saf Python fallback'e geciliyor..." -ForegroundColor Yellow
+        }
+    }
+}
+
+# 3d. Rust/Cargo yoksa ve wheel bulunamadiysa temiz saf Python fallback kurulumu
 if ([string]::IsNullOrEmpty($InstalledMode)) {
     Write-Host "  -> Cargo/Rust veya uyumlu .whl bulunamadi; saf Python (fallback) kurulumu yapiliyor..."
     & $VenvPython -m pip install --upgrade "openpyxl>=3.1" "requests>=2.28"
@@ -154,12 +192,9 @@ Write-Host "  -> Kurulum modu / Install mode: $InstalledMode"
 Write-Host "[4/4] Komut baslaticilari olusturuluyor / Creating command launchers: $BinDir"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-$VenvExe = Join-Path $VenvDir "Scripts\sanger-cli.exe"
-if ($InstalledMode -eq "python-fallback" -or -not (Test-Path $VenvExe)) {
-    $LauncherContent = "@echo off`r`n`"$VenvPython`" -c `"import sys; from sanger_cli.cli import main; sys.exit(main())`" %*`r`n"
-} else {
-    $LauncherContent = "@echo off`r`n`"$VenvExe`" %*`r`n"
-}
+# Windows'ta `sanger-cli update` sirasinda .exe dosya kilidini (WinError 5) onlemek icin
+# tum kurulum modlarinda dogrudan python -m sanger_cli kullanilir.
+$LauncherContent = "@echo off`r`n`"$VenvPython`" -m sanger_cli %*`r`n"
 Set-Content -Path (Join-Path $BinDir "sanger-cli.cmd") -Value $LauncherContent -Encoding ASCII
 Set-Content -Path (Join-Path $BinDir "sangercli.cmd") -Value $LauncherContent -Encoding ASCII
 
