@@ -422,6 +422,7 @@ def test_parallel_run_blast_batch_preserves_order_and_uses_workers(
     assert compute_workers("ebi", 2) == 2
 
     monkeypatch.setattr("sanger_cli.blast_providers.shutil.which", lambda _b: None)
+    monkeypatch.setattr("sanger_cli._backend.is_rust_active", lambda: False)
     db_fasta = tmp_path / "silva.fasta"
     seqs = [
         ("S1", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
@@ -734,4 +735,229 @@ def test_menu_settings_email_option_4(
     else:
         assert "Automatic" in out
         assert "Invalid email" in out
+
+
+def test_clean_dna_sequence_and_iupac_complement() -> None:
+    from sanger_cli.blast_excel import clean_dna_sequence
+    from sanger_cli.blast_providers import _clean_sequence, _reverse_complement
+
+    raw = "acgtu n ry sw km bd hv - 123\n"
+    cleaned = clean_dna_sequence(raw)
+    assert cleaned == "ACGTTNNNNNNNNNNN"
+    assert len(cleaned) == 16
+    assert _clean_sequence(raw + "AAAA") == "ACGTTNNNNNNNNNNNAAAA"
+    assert _reverse_complement("ACGTURYWSKMBDHVN") == "NBDHVKMSWRYAACGT"
+
+
+def test_run_blast_batch_uses_rust_with_explicit_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sanger_cli import _backend
+
+    if not _backend.is_rust_active():
+        pytest.skip("Rust extension not active")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.shutil.which", lambda _b: None)
+    db_fasta = tmp_path / "silva.fasta"
+    seqs = [
+        ("S1", "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"),
+        ("S2", "TGCATGCATGCATGCATGCATGCATGCATGCATGCATGCA"),
+    ]
+    db_fasta.write_text(
+        "\n".join(f">ACC_{n} Bacteria;{n} species\n{s}" for n, s in seqs),
+        encoding="utf-8",
+    )
+
+    called = {"rust": 0}
+    from sanger_cli import blast_providers
+
+    orig_match = blast_providers.match_fasta_batch
+
+    def _spy_match(*args: Any, **kwargs: Any):
+        called["rust"] += 1
+        return orig_match(*args, **kwargs)
+
+    monkeypatch.setattr("sanger_cli.blast_providers.match_fasta_batch", _spy_match)
+    out_xlsx = tmp_path / "rust_workers.xlsx"
+    results, saved = run_blast_batch(
+        seqs,
+        out_xlsx=out_xlsx,
+        provider="silva",
+        db_path=str(db_fasta),
+        workers=4,
+    )
+    assert saved.is_file()
+    assert called["rust"] == 1
+    assert [r.sample_name for r in results] == ["S1", "S2"]
+
+
+def test_batch_ab1_mott_and_primer_trimming_uses_rust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sanger_cli import _backend, ab1_io
+
+    core = _backend.get_core_module()
+    if core is None:
+        pytest.skip("Rust extension not active")
+
+    ab1_dir = tmp_path / "ab1"
+    ab1_dir.mkdir()
+    ab1_file = ab1_dir / "sample1.ab1"
+    # Create a minimal valid AB1 via Rust helper if available, or test spy on core wrapper
+    ab1_file.write_bytes(b"ABIF")
+
+    calls: List[tuple[str, str, bool]] = []
+
+    def _fake_fasta_py(srcs, dsts, min_q=0, trim_method="edge", trim_primers=False):
+        calls.append(("fasta", trim_method, trim_primers))
+        for dst in dsts:
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_text(">s1\nACGT\n", encoding="utf-8")
+        return dsts
+
+    def _fake_fastq_py(srcs, dsts, trim_method="none", trim_primers=False):
+        calls.append(("fastq", trim_method, trim_primers))
+        for dst in dsts:
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_text("@s1\nACGT\n+\nIIII\n", encoding="utf-8")
+        return dsts
+
+    monkeypatch.setattr(core, "batch_ab1_to_fasta_py", _fake_fasta_py)
+    monkeypatch.setattr(core, "batch_ab1_to_fastq_py", _fake_fastq_py)
+
+    ab1_io.batch_ab1_to_fasta(ab1_dir, out_dir=tmp_path / "fa", trim_method="mott", trim_primers=True)
+    ab1_io.batch_ab1_to_fastq(ab1_dir, out_dir=tmp_path / "fq", trim_method="mott", trim_primers=True)
+
+    assert calls == [
+        ("fasta", "mott", True),
+        ("fastq", "mott", True),
+    ]
+
+
+def test_blast_sequence_preserves_length_for_iupac_and_uracil(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import blast_sequence
+
+    submitted: List[str] = []
+
+    def _fake_submit(seq: str, **_kwargs: Any) -> tuple[str, int]:
+        submitted.append(seq)
+        return ("RID123", 1)
+
+    monkeypatch.setattr("sanger_cli.blast_excel._submit_qblast", _fake_submit)
+    monkeypatch.setattr("sanger_cli.blast_excel._poll_qblast", lambda *_a, **_kw: "<BlastOutput/>")
+    monkeypatch.setattr("sanger_cli.blast_excel._parse_blast_xml", lambda *_a, **_kw: [])
+
+    # 25 bases: ACGT + U + all 10 IUPAC ambiguity codes (R,Y,S,W,K,M,B,D,H,V) + lowercase + ACGTACGTAC
+    raw = "ACGTURYSWKMBDHVacgtacgtac"
+    hits = blast_sequence(raw)
+    assert hits == []
+    assert len(submitted) == 1
+    assert len(submitted[0]) == len(raw)
+    assert submitted[0] == "ACGTTNNNNNNNNNNACGTACGTAC"
+
+
+def test_batch_ab1_mott_and_primer_trimming_rust_python_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conftest import write_synthetic_ab1
+    from sanger_cli import _backend, ab1_io
+
+    core = _backend.get_core_module()
+    if core is None:
+        pytest.skip("Rust extension not active")
+
+    ab1_dir = tmp_path / "ab1"
+    ab1_dir.mkdir()
+    primer_27f = "AGAGTTTGATCATGGCTCAG"
+    core_seq = "ACGTACGTACGTACGTACGTACGTACGTACGT"
+    seq = f"NNNN{primer_27f}{core_seq}NNNN"
+    quals = [2] * 4 + [36] * (len(primer_27f) + len(core_seq)) + [2] * 4
+
+    write_synthetic_ab1(
+        ab1_dir / "sample1.ab1",
+        sample_id="SAMPLE_1",
+        sequence=seq,
+        qualities=quals,
+    )
+
+    rust_calls: List[str] = []
+    orig_fa = core.batch_ab1_to_fasta_py
+    orig_fq = core.batch_ab1_to_fastq_py
+
+    def _spy_fa(*args: Any, **kwargs: Any):
+        rust_calls.append("fasta")
+        return orig_fa(*args, **kwargs)
+
+    def _spy_fq(*args: Any, **kwargs: Any):
+        rust_calls.append("fastq")
+        return orig_fq(*args, **kwargs)
+
+    monkeypatch.setattr(core, "batch_ab1_to_fasta_py", _spy_fa)
+    monkeypatch.setattr(core, "batch_ab1_to_fastq_py", _spy_fq)
+
+    rust_fa_dir = tmp_path / "rust_fa"
+    rust_fq_dir = tmp_path / "rust_fq"
+    ab1_io.batch_ab1_to_fasta(ab1_dir, out_dir=rust_fa_dir, trim_method="mott", trim_primers=True)
+    ab1_io.batch_ab1_to_fastq(ab1_dir, out_dir=rust_fq_dir, trim_method="mott", trim_primers=True)
+    assert rust_calls == ["fasta", "fastq"]
+
+    # Force pure-Python fallback
+    monkeypatch.setattr(_backend, "get_core_module", lambda: None)
+    py_fa_dir = tmp_path / "py_fa"
+    py_fq_dir = tmp_path / "py_fq"
+    ab1_io.batch_ab1_to_fasta(ab1_dir, out_dir=py_fa_dir, trim_method="mott", trim_primers=True)
+    ab1_io.batch_ab1_to_fastq(ab1_dir, out_dir=py_fq_dir, trim_method="mott", trim_primers=True)
+
+    rust_fa = (rust_fa_dir / "sample1.fasta").read_text(encoding="utf-8")
+    py_fa = (py_fa_dir / "sample1.fasta").read_text(encoding="utf-8")
+    assert rust_fa == py_fa
+    assert core_seq in rust_fa
+    assert primer_27f not in rust_fa
+
+    rust_fq = (rust_fq_dir / "sample1.fastq").read_text(encoding="utf-8")
+    py_fq = (py_fq_dir / "sample1.fastq").read_text(encoding="utf-8")
+    assert rust_fq == py_fq
+    assert core_seq in rust_fq
+    assert primer_27f not in rust_fq
+
+
+def test_packaging_build_backend_dockerfile_release_sanity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    backend_path = root / "build_backend.py"
+    dockerfile_path = root / "Dockerfile"
+    release_path = root / ".github" / "workflows" / "release.yml"
+
+    assert backend_path.is_file()
+    assert dockerfile_path.is_file()
+    assert release_path.is_file()
+
+    spec = importlib.util.spec_from_file_location("build_backend", backend_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv("SANGER_CLI_PURE_PYTHON", "1")
+    assert mod._use_maturin() is False
+    assert mod.get_requires_for_build_wheel() == []
+
+    monkeypatch.delenv("SANGER_CLI_PURE_PYTHON", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda _cmd: "/usr/bin/cargo")
+    assert mod._use_maturin() is True
+    assert mod.get_requires_for_build_wheel() == [mod._MATURIN_REQUIREMENT]
+
+    dockerfile_text = dockerfile_path.read_text(encoding="utf-8")
+    assert "build_backend.py" in dockerfile_text
+    assert "COPY crates ./crates" in dockerfile_text
+
+    release_text = release_path.read_text(encoding="utf-8")
+    assert "aarch64" in release_text
+    assert "./build_backend.py" in release_text
+
+
 

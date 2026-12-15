@@ -738,4 +738,12 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn test_clean_dna_bytes_iupac_and_uracil() {
+        let raw = "acgtu n ry sw km bd hv - 123\n";
+        let cleaned = clean_dna_bytes(raw);
+        assert_eq!(cleaned, b"ACGTTNNNNNNNNNNN");
+        assert_eq!(cleaned.len(), 16);
+    }
 }

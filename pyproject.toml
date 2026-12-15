@@ -53,5 +53,5 @@ module-name = "sanger_cli._core"
 bindings = "pyo3"
 features = ["pyo3/extension-module"]
 python-source = "."
-include = ["sanger_cli/**/*.py", "LICENSE", "README.md"]
+include = ["sanger_cli/**/*.py", "build_backend.py", "LICENSE", "README.md"]
 exclude = ["sanger_cli/*.so", "sanger_cli/*.pyd", "sanger_cli/*.dylib", "sanger_cli/**/__pycache__/**"]

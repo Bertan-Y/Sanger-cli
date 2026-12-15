@@ -28,6 +28,7 @@ from .blast_excel import (
     BlastHit,
     _parse_blast_xml,
     blast_sequence,
+    clean_dna_sequence,
     parse_species_and_strain,
 )
 from .i18n import get_config_dir, load_config, save_config, t
@@ -41,7 +42,10 @@ DEFAULT_BLAST_EMAIL = "sanger-cli@example.org"
 LOCAL_PROVIDERS = frozenset({"unite", "silva", "gtdb"})
 REMOTE_PROVIDERS = frozenset({"ncbi", "bold", "ebi", "ddbj", "ezbiocloud"})
 
-_COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+_COMPLEMENT = str.maketrans(
+    "ACGTUacgtuNnRrYySsWwKkMmBbVvDdHh",
+    "TGCAAtgcaaNnYyRrSsWwMmKkVvBbHhDd",
+)
 _BLAST_DB_EXTS = (".nin", ".nhr", ".nsq", ".nal", ".00.nin", ".ndb")
 _TR_ASCII = str.maketrans("ğĞüÜşŞıİöÖçÇ", "gGuUsSiIoOcC")
 
@@ -513,7 +517,7 @@ def save_email(email: str) -> str:
 
 
 def _clean_sequence(sequence: str) -> str:
-    clean_seq = re.sub(r"[^ACGTNacgtn]", "", sequence).upper()
+    clean_seq = clean_dna_sequence(sequence)
     if len(clean_seq) < 20:
         raise ValueError("BLAST sorgusu için dizi en az 20 baz uzunluğunda olmalıdır.")
     return clean_seq
@@ -635,7 +639,7 @@ def _match_fasta_python(
 
     scored_candidates: List[Tuple[int, str, str, bool]] = []
     for header, ref_seq in _iter_fasta(fasta_path):
-        clean_ref = re.sub(r"[^ACGTN]", "", ref_seq)
+        clean_ref = clean_dna_sequence(ref_seq)
         if not clean_ref:
             continue
         r_kmers = _kmer_set(clean_ref, k)

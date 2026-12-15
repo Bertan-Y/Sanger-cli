@@ -185,6 +185,16 @@ fn apply_trimming(
     (s, q)
 }
 
+fn ensure_parent_dir(dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn ab1_to_fasta(
     src: &Path,
     dst: &Path,
@@ -209,10 +219,7 @@ pub fn ab1_to_fasta(
         rec.sample_id
     };
 
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
-    }
+    ensure_parent_dir(dst)?;
     fs::write(dst, format_fasta(&header, &seq))
         .map_err(|e| format!("Failed to write {}: {}", dst.display(), e))?;
     Ok(dst.to_path_buf())
@@ -241,10 +248,7 @@ pub fn ab1_to_fastq(
         rec.sample_id
     };
 
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
-    }
+    ensure_parent_dir(dst)?;
     fs::write(dst, format_fastq(&header, &seq, &quals))
         .map_err(|e| format!("Failed to write {}: {}", dst.display(), e))?;
     Ok(dst.to_path_buf())
@@ -267,21 +271,23 @@ pub fn fasta_to_fastq(src: &Path, dst: &Path, default_q: u8) -> Result<PathBuf, 
         out.push_str(&format_fastq(header, &r.sequence, &quals));
     }
 
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
-    }
+    ensure_parent_dir(dst)?;
     fs::write(dst, out).map_err(|e| format!("Failed to write {}: {}", dst.display(), e))?;
     Ok(dst.to_path_buf())
 }
 
-pub fn batch_ab1_to_fastq(srcs: &[PathBuf], dsts: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+pub fn batch_ab1_to_fastq(
+    srcs: &[PathBuf],
+    dsts: &[PathBuf],
+    trim_method: &str,
+    do_trim_primers: bool,
+) -> Result<Vec<PathBuf>, String> {
     if srcs.len() != dsts.len() {
         return Err("srcs and dsts length mismatch".to_string());
     }
     srcs.par_iter()
         .zip(dsts.par_iter())
-        .map(|(s, d)| ab1_to_fastq(s, d, "none", false))
+        .map(|(s, d)| ab1_to_fastq(s, d, trim_method, do_trim_primers))
         .collect()
 }
 
@@ -289,13 +295,15 @@ pub fn batch_ab1_to_fasta(
     srcs: &[PathBuf],
     dsts: &[PathBuf],
     min_q: u8,
+    trim_method: &str,
+    do_trim_primers: bool,
 ) -> Result<Vec<PathBuf>, String> {
     if srcs.len() != dsts.len() {
         return Err("srcs and dsts length mismatch".to_string());
     }
     srcs.par_iter()
         .zip(dsts.par_iter())
-        .map(|(s, d)| ab1_to_fasta(s, d, min_q, "edge", false))
+        .map(|(s, d)| ab1_to_fasta(s, d, min_q, trim_method, do_trim_primers))
         .collect()
 }
 
@@ -340,10 +348,65 @@ mod tests {
         assert_eq!(fa_recs[0].sequence, "TCGATCGA");
 
         let fq_path = dir.join("out.fastq");
-        batch_ab1_to_fastq(std::slice::from_ref(&ab1_path), std::slice::from_ref(&fq_path)).unwrap();
+        batch_ab1_to_fastq(
+            std::slice::from_ref(&ab1_path),
+            std::slice::from_ref(&fq_path),
+            "none",
+            false,
+        )
+        .unwrap();
         let fq_recs = parse_fastq(&fs::read_to_string(&fq_path).unwrap());
         assert_eq!(fq_recs[0].sequence, seq);
         assert_eq!(fq_recs[0].qualities, quals);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_batch_ab1_mott_and_primer_trimming() {
+        let dir = std::env::temp_dir().join("sanger_core_fastx_mott_primer_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let low_q_5p = "NNNN";
+        let primer_27f = "AGAGTTTGATCATGGCTCAG";
+        let core_seq = "ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let low_q_3p = "NNNN";
+        let seq = format!("{low_q_5p}{primer_27f}{core_seq}{low_q_3p}");
+
+        let mut quals = vec![2u8; low_q_5p.len()];
+        quals.extend(vec![35u8; primer_27f.len() + core_seq.len()]);
+        quals.extend(vec![2u8; low_q_3p.len()]);
+
+        let raw = build_minimal_abif("MOTT_PRIMER", &seq, &quals, "GATC", 11.0);
+        let ab1_path = dir.join("mott_primer.ab1");
+        fs::write(&ab1_path, &raw).unwrap();
+
+        let fa_path = dir.join("out.fasta");
+        batch_ab1_to_fasta(
+            std::slice::from_ref(&ab1_path),
+            std::slice::from_ref(&fa_path),
+            0,
+            "mott",
+            true,
+        )
+        .unwrap();
+        let fa_recs = parse_fasta(&fs::read_to_string(&fa_path).unwrap());
+        assert_eq!(fa_recs.len(), 1);
+        assert_eq!(fa_recs[0].sequence, core_seq);
+
+        let fq_path = dir.join("out.fastq");
+        batch_ab1_to_fastq(
+            std::slice::from_ref(&ab1_path),
+            std::slice::from_ref(&fq_path),
+            "mott",
+            true,
+        )
+        .unwrap();
+        let fq_recs = parse_fastq(&fs::read_to_string(&fq_path).unwrap());
+        assert_eq!(fq_recs.len(), 1);
+        assert_eq!(fq_recs[0].sequence, core_seq);
+        assert_eq!(fq_recs[0].qualities, vec![35u8; core_seq.len()]);
 
         let _ = fs::remove_dir_all(&dir);
     }

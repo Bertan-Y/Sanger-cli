@@ -673,7 +673,8 @@ def ab1_to_fasta(
 
     core = _backend.get_core_module()
     if core is not None and hasattr(core, "ab1_to_fasta_py"):
-        core.ab1_to_fasta_py(str(src), str(dst), int(min_q), trim_method, bool(trim_primers))
+        clamped_q = max(0, min(int(min_q), 255))
+        core.ab1_to_fasta_py(str(src), str(dst), clamped_q, trim_method, bool(trim_primers))
         return dst
 
     rec = read_ab1(src)
@@ -766,11 +767,16 @@ def batch_ab1_to_fasta(
     if (
         core is not None
         and hasattr(core, "batch_ab1_to_fasta_py")
-        and trim_method == "edge"
-        and not trim_primers
         and files
     ):
-        core.batch_ab1_to_fasta_py([str(p) for p in files], [str(p) for p in out_paths], int(min_q))
+        clamped_q = max(0, min(int(min_q), 255))
+        core.batch_ab1_to_fasta_py(
+            [str(p) for p in files],
+            [str(p) for p in out_paths],
+            clamped_q,
+            trim_method=trim_method,
+            trim_primers=trim_primers,
+        )
         return out_paths
 
     outputs: List[Path] = []
@@ -803,11 +809,14 @@ def batch_ab1_to_fastq(
     if (
         core is not None
         and hasattr(core, "batch_ab1_to_fastq_py")
-        and trim_method == "none"
-        and not trim_primers
         and files
     ):
-        core.batch_ab1_to_fastq_py([str(p) for p in files], [str(p) for p in out_paths])
+        core.batch_ab1_to_fastq_py(
+            [str(p) for p in files],
+            [str(p) for p in out_paths],
+            trim_method=trim_method,
+            trim_primers=trim_primers,
+        )
         return out_paths
 
     outputs: List[Path] = []

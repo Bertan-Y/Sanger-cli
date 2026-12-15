@@ -2,7 +2,16 @@ __pycache__/
 *.py[cod]
 dist/
 build/
+target/
+wheels/
 .git/
+.venv/
+venv/
 .pytest_cache/
 tests/
 *.egg-info/
+*.so
+*.pyd
+*.dll
+*.dylib
+.DS_Store

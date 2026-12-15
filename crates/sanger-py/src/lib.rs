@@ -118,15 +118,20 @@ fn fasta_to_fastq_py(py: Python<'_>, src: &str, dst: &str, default_q: u8) -> PyR
 
 /// Convert multiple `.ab1` files to `.fastq` in parallel using `rayon`.
 #[pyfunction]
+#[pyo3(signature = (srcs, dsts, trim_method="none", trim_primers=false))]
 fn batch_ab1_to_fastq_py(
     py: Python<'_>,
     srcs: Vec<String>,
     dsts: Vec<String>,
+    trim_method: &str,
+    trim_primers: bool,
 ) -> PyResult<Vec<String>> {
     let s_paths: Vec<PathBuf> = srcs.into_iter().map(PathBuf::from).collect();
     let d_paths: Vec<PathBuf> = dsts.into_iter().map(PathBuf::from).collect();
     let outs = py
-        .allow_threads(|| sanger_core::fastx::batch_ab1_to_fastq(&s_paths, &d_paths))
+        .allow_threads(|| {
+            sanger_core::fastx::batch_ab1_to_fastq(&s_paths, &d_paths, trim_method, trim_primers)
+        })
         .map_err(PyValueError::new_err)?;
     Ok(outs
         .into_iter()
@@ -136,17 +141,27 @@ fn batch_ab1_to_fastq_py(
 
 /// Convert multiple `.ab1` files to `.fasta` in parallel using `rayon`.
 #[pyfunction]
-#[pyo3(signature = (srcs, dsts, min_q=0))]
+#[pyo3(signature = (srcs, dsts, min_q=0, trim_method="edge", trim_primers=false))]
 fn batch_ab1_to_fasta_py(
     py: Python<'_>,
     srcs: Vec<String>,
     dsts: Vec<String>,
     min_q: u8,
+    trim_method: &str,
+    trim_primers: bool,
 ) -> PyResult<Vec<String>> {
     let s_paths: Vec<PathBuf> = srcs.into_iter().map(PathBuf::from).collect();
     let d_paths: Vec<PathBuf> = dsts.into_iter().map(PathBuf::from).collect();
     let outs = py
-        .allow_threads(|| sanger_core::fastx::batch_ab1_to_fasta(&s_paths, &d_paths, min_q))
+        .allow_threads(|| {
+            sanger_core::fastx::batch_ab1_to_fasta(
+                &s_paths,
+                &d_paths,
+                min_q,
+                trim_method,
+                trim_primers,
+            )
+        })
         .map_err(PyValueError::new_err)?;
     Ok(outs
         .into_iter()

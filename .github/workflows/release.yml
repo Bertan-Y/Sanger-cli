@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        target: [x86_64]
+        target: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -92,7 +92,7 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           tar --exclude=__pycache__ --transform "s,^\.,sanger-cli-${VER}," \
             -czf "dist/sanger-cli-${VER}-src.tar.gz" \
-            ./sanger_cli ./crates ./Cargo.toml ./Cargo.lock ./pyproject.toml \
+            ./sanger_cli ./crates ./Cargo.toml ./Cargo.lock ./pyproject.toml ./build_backend.py \
             ./README.md ./README.tr.md ./LICENSE \
             ./install_mac.sh ./install_windows.ps1 ./install_windows.bat ./sanger_qc_recall.sh
       - name: Upload sdist

@@ -291,6 +291,15 @@ def _parse_blast_xml(xml_text: str, max_hits: int = 10) -> List[BlastHit]:
     return hits
 
 
+_IUPAC_TO_ACGTN = str.maketrans("URYSWKMBDHV", "TNNNNNNNNNN")
+_NON_ACGTN_RE = re.compile(r"[^ACGTN]")
+
+
+def clean_dna_sequence(sequence: str) -> str:
+    """Normalize a DNA/RNA sequence to uppercase ACGTN, mapping U->T and IUPAC codes to N."""
+    return _NON_ACGTN_RE.sub("", sequence.upper().translate(_IUPAC_TO_ACGTN))
+
+
 def blast_sequence(
     sequence: str,
     database: str = "nt",
@@ -301,7 +310,7 @@ def blast_sequence(
     api_key: Optional[str] = None,
 ) -> List[BlastHit]:
     """Query NCBI BLAST for a DNA sequence and return up to `hitlist_size` BlastHits."""
-    clean_seq = re.sub(r"[^ACGTNacgtn]", "", sequence)
+    clean_seq = clean_dna_sequence(sequence)
     if len(clean_seq) < 20:
         raise ValueError("BLAST sorgusu için dizi en az 20 baz uzunluğunda olmalıdır.")
 
@@ -625,7 +634,6 @@ def run_blast_batch(
     db_p: Optional[Path] = None
     if (
         total > 0
-        and workers is None
         and prov != "ncbi"
         and resolved_db_path
         and _backend.is_rust_active()
@@ -642,24 +650,40 @@ def run_blast_batch(
             db_p = candidate_p
 
     if use_rust_fasta_batch and db_p is not None:
-        try:
-            batch_hits = match_fasta_batch(
-                [seq for _, seq in samples],
-                db_p,
-                provider=prov,
-                hitlist_size=hitlist_size,
-            )
-            for idx, ((name, seq), hits) in enumerate(zip(samples, batch_hits)):
+        short_err = "BLAST sorgusu için dizi en az 20 baz uzunluğunda olmalıdır."
+        valid_items: List[Tuple[int, str, str]] = []
+        completed = 0
+        for idx, (name, seq) in enumerate(samples):
+            if len(clean_dna_sequence(seq)) < 20:
                 qc = qc_map.get(name) if qc_map else None
-                ordered_results[idx] = _build_sample_result(name, seq, hits, None, qc)
+                ordered_results[idx] = _build_sample_result(name, seq, [], short_err, qc)
+                completed += 1
                 if progress_cb:
-                    progress_cb(idx + 1, total, name)
-        except Exception as exc:
-            for idx, (name, seq) in enumerate(samples):
-                qc = qc_map.get(name) if qc_map else None
-                ordered_results[idx] = _build_sample_result(name, seq, [], str(exc), qc)
-                if progress_cb:
-                    progress_cb(idx + 1, total, name)
+                    progress_cb(completed, total, name)
+            else:
+                valid_items.append((idx, name, seq))
+
+        if valid_items:
+            try:
+                batch_hits = match_fasta_batch(
+                    [seq for _, _, seq in valid_items],
+                    db_p,
+                    provider=prov,
+                    hitlist_size=hitlist_size,
+                )
+                for (idx, name, seq), hits in zip(valid_items, batch_hits):
+                    qc = qc_map.get(name) if qc_map else None
+                    ordered_results[idx] = _build_sample_result(name, seq, hits, None, qc)
+                    completed += 1
+                    if progress_cb:
+                        progress_cb(completed, total, name)
+            except Exception as exc:
+                for idx, name, seq in valid_items:
+                    qc = qc_map.get(name) if qc_map else None
+                    ordered_results[idx] = _build_sample_result(name, seq, [], str(exc), qc)
+                    completed += 1
+                    if progress_cb:
+                        progress_cb(completed, total, name)
     elif total > 0:
         effective_workers = compute_workers(prov, total, workers=workers)
         progress_lock = threading.Lock()
@@ -675,6 +699,7 @@ def run_blast_batch(
                         database=resolved_db,
                         entrez_query=entrez_query,
                         hitlist_size=hitlist_size,
+                        api_key=api_key,
                     )
                 else:
                     hits = query_provider(
