@@ -1124,5 +1124,70 @@ def test_run_blast_batch_ebi_short_circuits_on_rate_limit(
         assert res.hits == []
 
 
+def test_menu_blast_ebi_subdb_descriptions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from sanger_cli import cli as cli_mod
+    from sanger_cli.blast_providers import get_all_providers
+    from sanger_cli.i18n import set_lang
+
+    ebi_idx = next(i for i, spec in enumerate(get_all_providers(), 1) if spec.key == "ebi")
+    captured_batch_calls: List[Dict[str, Any]] = []
+
+    monkeypatch.setattr(
+        cli_mod,
+        "_collect_sequences_for_blast",
+        lambda _work_dir, th=None: ([("S1", "ACGT" * 20)], {}),
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "run_blast_batch",
+        lambda samples, **kwargs: (
+            captured_batch_calls.append(kwargs) or ([], tmp_path / "out.xlsx")
+        ),
+    )
+    monkeypatch.setattr(cli_mod, "_format_blast_summary", lambda *_a, **_kw: "OK")
+    monkeypatch.setattr(cli_mod, "prompt_save_txt", lambda *_a, **_kw: None)
+
+    # Select ebi provider, sub-db #2 (em_pro), hits=5, default xlsx
+    inputs = iter([str(ebi_idx), "2", "5", ""])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+
+    set_lang("tr")
+    try:
+        cli_mod._menu_blast(tmp_path)
+    finally:
+        set_lang("tr")
+
+    out_tr = capsys.readouterr().out
+    assert "  1. em_all (Tüm ENA Nükleotid Dizileri)" in out_tr
+    assert "  2. em_pro (Prokaryotlar: Bakteri & Arke)" in out_tr
+    assert "  3. em_fun (Mantarlar / Fungi)" in out_tr
+    assert "  4. em_pln (Bitkiler / Plants)" in out_tr
+    assert "  5. em_ncr_std (Kodlamayan RNA / rRNA / tRNA)" in out_tr
+    assert captured_batch_calls[-1]["provider"] == "ebi"
+    assert captured_batch_calls[-1]["database"] == "em_pro"
+
+    # Also verify English descriptions and em_all selection
+    inputs_en = iter([str(ebi_idx), "1", "5", ""])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs_en))
+    set_lang("en")
+    try:
+        cli_mod._menu_blast(tmp_path)
+    finally:
+        set_lang("tr")
+
+    out_en = capsys.readouterr().out
+    assert "  1. em_all (All ENA Nucleotide Sequences)" in out_en
+    assert "  2. em_pro (Prokaryotes: Bacteria & Archaea)" in out_en
+    assert "  3. em_fun (Fungi)" in out_en
+    assert "  4. em_pln (Plants)" in out_en
+    assert "  5. em_ncr_std (Non-coding RNA / rRNA / tRNA)" in out_en
+    assert captured_batch_calls[-1]["database"] == "em_all"
+
+
+
 
 

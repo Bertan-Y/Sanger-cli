@@ -963,7 +963,12 @@ def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
     elif provider in ("bold", "ebi", "ddbj"):
         print(t("blast.menu.subdb_title", provider=prov_label))
         for i, sub_db in enumerate(spec.sub_dbs, 1):
-            print(f"  {i}. {sub_db}")
+            desc_key = f"blast.subdb.{provider}.{sub_db}"
+            desc = t(desc_key)
+            if desc != desc_key:
+                print(f"  {i}. {sub_db} ({desc})")
+            else:
+                print(f"  {i}. {sub_db}")
         db_choice = input(t("blast.menu.subdb_prompt")).strip() or "1"
         try:
             db_key = spec.sub_dbs[int(db_choice) - 1]
