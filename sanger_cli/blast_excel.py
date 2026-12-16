@@ -615,6 +615,7 @@ def run_blast_batch(
     """Run BLAST/identification for (sample_name, sequence) pairs concurrently and export to Excel."""
     from . import _backend
     from .blast_providers import (
+        EbiRateLimitError,
         _is_blast_db,
         compute_workers,
         get_provider_spec,
@@ -688,10 +689,21 @@ def run_blast_batch(
         effective_workers = compute_workers(prov, total, workers=workers)
         progress_lock = threading.Lock()
         completed = 0
+        ebi_block_error: Optional[str] = None
 
         def _run_one(idx: int, name: str, seq: str) -> Tuple[int, SampleBlastResult]:
-            nonlocal completed
+            nonlocal completed, ebi_block_error
             qc = qc_map.get(name) if qc_map else None
+            if prov == "ebi":
+                with progress_lock:
+                    blocked_msg = ebi_block_error
+                if blocked_msg is not None:
+                    res = _build_sample_result(name, seq, [], blocked_msg, qc)
+                    if progress_cb:
+                        with progress_lock:
+                            completed += 1
+                            progress_cb(completed, total, name)
+                    return idx, res
             try:
                 if prov == "ncbi":
                     hits = blast_sequence(
@@ -712,6 +724,13 @@ def run_blast_batch(
                         api_key=api_key,
                     )
                 res = _build_sample_result(name, seq, hits, None, qc)
+            except EbiRateLimitError as exc:
+                msg = str(exc)
+                if prov == "ebi":
+                    with progress_lock:
+                        if ebi_block_error is None:
+                            ebi_block_error = msg
+                res = _build_sample_result(name, seq, [], msg, qc)
             except Exception as exc:
                 res = _build_sample_result(name, seq, [], str(exc), qc)
 

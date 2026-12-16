@@ -57,6 +57,13 @@ _ORIG_REQUESTS_POST = requests.post
 _HTTP_SESSION: Optional[requests.Session] = None
 _HTTP_SESSION_LOCK = threading.Lock()
 
+_EBI_SUBMIT_LOCK = threading.Lock()
+_EBI_LAST_SUBMIT_TS: float = 0.0
+
+
+class EbiRateLimitError(RuntimeError):
+    """Raised when EMBL-EBI BLAST rejects requests due to rate-limiting or fair-use policy."""
+
 
 def _get_http_session() -> requests.Session:
     """Return a module-level thread-safe requests.Session for connection pooling."""
@@ -409,7 +416,7 @@ def compute_workers(
     if provider in LOCAL_PROVIDERS or (spec is not None and spec.is_local):
         return min(num_samples, max(1, cpu))
     if provider == "ebi":
-        return min(num_samples, 2)
+        return 1
     return min(num_samples, max(2, min(8, cpu)))
 
 
@@ -1037,11 +1044,67 @@ def _extract_ebi_error(text: str) -> str:
     return raw[:300]
 
 
+def _get_ebi_submit_delay(submit_delay: Optional[float]) -> float:
+    """Return effective minimum delay (seconds) between EBI /run submissions."""
+    if submit_delay is not None:
+        return max(0.0, float(submit_delay))
+    raw = os.environ.get("SANGER_CLI_EBI_DELAY", "3.0").strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 3.0
+
+
+def _wait_ebi_submit_slot(delay: float) -> None:
+    """Serialize EBI /run submissions so consecutive attempts are spaced by at least delay."""
+    global _EBI_LAST_SUBMIT_TS
+    with _EBI_SUBMIT_LOCK:
+        if delay > 0.0 and _EBI_LAST_SUBMIT_TS > 0.0:
+            elapsed = time.monotonic() - _EBI_LAST_SUBMIT_TS
+            if elapsed < delay:
+                time.sleep(delay - elapsed)
+        _EBI_LAST_SUBMIT_TS = time.monotonic()
+
+
+def _touch_ebi_submit_ts() -> None:
+    """Record the timestamp of an EBI /run submission attempt."""
+    global _EBI_LAST_SUBMIT_TS
+    with _EBI_SUBMIT_LOCK:
+        _EBI_LAST_SUBMIT_TS = time.monotonic()
+
+
+def _is_ebi_rate_limit(status_code: int, text: str) -> bool:
+    """Return True when an EBI response indicates HTTP 429 or a fair-use temporary block."""
+    if status_code == 429:
+        return True
+    if status_code == 400:
+        lower = (text or "").lower()
+        return "temporarily blocked" in lower or "fair-use-policy" in lower
+    return False
+
+
+def _format_ebi_rate_limit_message(desc: str, status_code: int) -> str:
+    """Build an actionable fair-use / rate-limit error message for EMBL-EBI BLAST."""
+    email_note = (
+        f" (currently using default {DEFAULT_BLAST_EMAIL})"
+        if not has_custom_email()
+        else ""
+    )
+    return (
+        f"EMBL-EBI BLAST HTTP {status_code} (fair-use / rate-limit block): {desc}. "
+        f"Please wait before retrying and set a real contact email via SANGER_CLI_EMAIL"
+        f"{email_note} to comply with EMBL-EBI Fair-Use Policy."
+    )
+
+
 def _raise_for_ebi_status(resp: Any) -> None:
-    """Raise a clear RuntimeError with XML error description on EBI 4xx/5xx."""
+    """Raise a clear RuntimeError (or EbiRateLimitError) with XML error description on EBI 4xx/5xx."""
     status_code = getattr(resp, "status_code", 200)
     if status_code >= 400:
-        desc = _extract_ebi_error(getattr(resp, "text", ""))
+        raw_text = getattr(resp, "text", "")
+        desc = _extract_ebi_error(raw_text)
+        if _is_ebi_rate_limit(status_code, f"{raw_text}\n{desc}"):
+            raise EbiRateLimitError(_format_ebi_rate_limit_message(desc, status_code))
         raise RuntimeError(f"EMBL-EBI BLAST HTTP {status_code}: {desc}")
     resp.raise_for_status()
 
@@ -1054,6 +1117,9 @@ def query_ebi(
     poll_interval: int = 5,
     max_wait_seconds: int = 300,
     timeout: int = 30,
+    submit_delay: Optional[float] = None,
+    max_retries: int = 2,
+    retry_delay: Optional[float] = None,
 ) -> List[BlastHit]:
     """Submit sequence to EMBL-EBI NCBI BLAST REST API, poll status, and parse XML."""
     clean_seq = _clean_sequence(sequence)
@@ -1062,20 +1128,43 @@ def query_ebi(
     limit_str = _snap_ebi_limit(hitlist_size)
     resolved_email = (email or "").strip() or get_saved_email()
 
-    run_resp = _http_post(
-        f"{EBI_BLAST_BASE_URL}/run",
-        data={
-            "email": resolved_email,
-            "program": "blastn",
-            "stype": "dna",
-            "sequence": clean_seq,
-            "database": resolved_db,
-            "alignments": limit_str,
-            "scores": limit_str,
-        },
-        timeout=timeout,
-    )
-    _raise_for_ebi_status(run_resp)
+    effective_submit_delay = _get_ebi_submit_delay(submit_delay)
+    effective_retry_delay = 20.0 if retry_delay is None else max(0.0, float(retry_delay))
+    attempts = max(0, int(max_retries)) + 1
+
+    run_resp: Any = None
+    for attempt in range(attempts):
+        _wait_ebi_submit_slot(effective_submit_delay)
+        run_resp = _http_post(
+            f"{EBI_BLAST_BASE_URL}/run",
+            data={
+                "email": resolved_email,
+                "program": "blastn",
+                "stype": "dna",
+                "sequence": clean_seq,
+                "database": resolved_db,
+                "alignments": limit_str,
+                "scores": limit_str,
+            },
+            timeout=timeout,
+        )
+        _touch_ebi_submit_ts()
+
+        status_code = getattr(run_resp, "status_code", 200)
+        if status_code >= 400:
+            raw_text = getattr(run_resp, "text", "")
+            desc = _extract_ebi_error(raw_text)
+            if _is_ebi_rate_limit(status_code, f"{raw_text}\n{desc}"):
+                if attempt < attempts - 1:
+                    backoff = effective_retry_delay * (attempt + 1)
+                    if backoff > 0.0:
+                        time.sleep(backoff)
+                    continue
+                raise EbiRateLimitError(_format_ebi_rate_limit_message(desc, status_code))
+            raise RuntimeError(f"EMBL-EBI BLAST HTTP {status_code}: {desc}")
+        run_resp.raise_for_status()
+        break
+
     job_id = run_resp.text.strip()
     if not job_id:
         raise RuntimeError("EMBL-EBI BLAST job ID alınamadı.")

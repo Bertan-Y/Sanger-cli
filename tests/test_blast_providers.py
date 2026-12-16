@@ -210,7 +210,7 @@ def test_query_ebi_submit_poll_result(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError(f"Unexpected URL: {url}")
 
     monkeypatch.setattr("sanger_cli.blast_providers.requests.get", _fake_get)
-    hits = query_ebi("ACGT" * 25, database="em_all", hitlist_size=7, poll_interval=0)
+    hits = query_ebi("ACGT" * 25, database="em_all", hitlist_size=7, poll_interval=0, submit_delay=0)
     assert len(hits) == 1
     assert hits[0].accession == "LC123456"
     assert hits[0].species == "Bacillus subtilis"
@@ -248,7 +248,7 @@ def test_ebi_provider_databases_and_legacy_aliases(monkeypatch: pytest.MonkeyPat
         ("em_rel_std", "em_all"),
         ("em_pro", "em_pro"),
     ]:
-        query_ebi("ACGT" * 25, database=legacy, poll_interval=0)
+        query_ebi("ACGT" * 25, database=legacy, poll_interval=0, submit_delay=0)
         assert submitted_dbs[-1] == expected
 
 
@@ -286,7 +286,7 @@ def test_query_ebi_xml_error_description_extraction(monkeypatch: pytest.MonkeyPa
         lambda *_a, **_kw: _FakeResponse(text=err_xml, status_code=400),
     )
     with pytest.raises(RuntimeError, match=r"EMBL-EBI BLAST HTTP 400: Invalid parameters: database \[bad_db\]"):
-        query_ebi("ACGT" * 25, database="bad_db", poll_interval=0)
+        query_ebi("ACGT" * 25, database="bad_db", poll_interval=0, submit_delay=0)
 
 
 def test_query_ddbj_xml_and_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -418,8 +418,9 @@ def test_parallel_run_blast_batch_preserves_order_and_uses_workers(
     assert compute_workers("unite", 6) == 4
     assert compute_workers("ncbi", 10) == 4
     assert compute_workers("ncbi", 2) == 2
-    assert compute_workers("ebi", 10) == 2
-    assert compute_workers("ebi", 2) == 2
+    assert compute_workers("ebi", 10) == 1
+    assert compute_workers("ebi", 2) == 1
+    assert compute_workers("ebi", 10, workers=3) == 3
 
     monkeypatch.setattr("sanger_cli.blast_providers.shutil.which", lambda _b: None)
     monkeypatch.setattr("sanger_cli._backend.is_rust_active", lambda: False)
@@ -669,7 +670,7 @@ def test_blast_email_config_and_ebi_submission(
 
     monkeypatch.setattr("sanger_cli.blast_providers.requests.post", _fake_post)
     monkeypatch.setattr("sanger_cli.blast_providers.requests.get", _fake_get)
-    hits = query_ebi("ACGT" * 25, poll_interval=0)
+    hits = query_ebi("ACGT" * 25, poll_interval=0, submit_delay=0)
     assert len(hits) == 1
     assert captured_email["ebi"] == "researcher@lab.org"
 
@@ -958,6 +959,170 @@ def test_packaging_build_backend_dockerfile_release_sanity(
     release_text = release_path.read_text(encoding="utf-8")
     assert "aarch64" in release_text
     assert "./build_backend.py" in release_text
+
+
+def test_query_ebi_rate_limiter_spaces_submissions(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sanger_cli.blast_providers as bp
+
+    sleeps: List[float] = []
+    now = [100.0]
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(secs: float) -> None:
+        sleeps.append(secs)
+        now[0] += secs
+
+    monkeypatch.setattr(bp.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(bp.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(bp, "_EBI_LAST_SUBMIT_TS", 0.0)
+
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.post",
+        lambda *_a, **_kw: _FakeResponse(text="EBI-JOB-RL-1"),
+    )
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.get",
+        lambda url, **_kw: _FakeResponse(text="FINISHED" if "/status/" in url else _SAMPLE_BLAST_XML),
+    )
+
+    query_ebi("ACGT" * 25, poll_interval=0, submit_delay=3.0)
+    assert sleeps == []
+
+    now[0] += 0.5
+    query_ebi("ACGT" * 25, poll_interval=0, submit_delay=3.0)
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(2.5)
+
+
+def test_query_ebi_retries_on_fair_use_block_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sanger_cli.blast_providers as bp
+
+    sleeps: List[float] = []
+    monkeypatch.setattr(bp.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(bp, "_EBI_LAST_SUBMIT_TS", 0.0)
+
+    block_xml = (
+        "<error><description>You have been temporarily blocked from submitting new "
+        "sequence analysis jobs due to fair-use-policy</description></error>"
+    )
+    responses = iter(
+        [
+            _FakeResponse(text=block_xml, status_code=400),
+            _FakeResponse(text="Too many requests", status_code=429),
+            _FakeResponse(text="EBI-JOB-RETRY-OK", status_code=200),
+        ]
+    )
+
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.post",
+        lambda *_a, **_kw: next(responses),
+    )
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.get",
+        lambda url, **_kw: _FakeResponse(text="FINISHED" if "/status/" in url else _SAMPLE_BLAST_XML),
+    )
+
+    hits = query_ebi(
+        "ACGT" * 25,
+        poll_interval=0,
+        submit_delay=0,
+        max_retries=2,
+        retry_delay=5.0,
+    )
+    assert len(hits) == 1
+    assert sleeps == [5.0, 10.0]
+
+
+def test_query_ebi_raises_rate_limit_error_after_retries_with_email_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sanger_cli.blast_providers as bp
+    from sanger_cli.blast_providers import EbiRateLimitError
+
+    sleeps: List[float] = []
+    monkeypatch.setattr(bp.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(bp, "_EBI_LAST_SUBMIT_TS", 0.0)
+    monkeypatch.delenv("SANGER_CLI_EMAIL", raising=False)
+    save_email("")
+
+    block_xml = (
+        "<error><description>You have been temporarily blocked from submitting new "
+        "sequence analysis jobs</description></error>"
+    )
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.post",
+        lambda *_a, **_kw: _FakeResponse(text=block_xml, status_code=400),
+    )
+
+    with pytest.raises(EbiRateLimitError) as exc_info:
+        query_ebi(
+            "ACGT" * 25,
+            poll_interval=0,
+            submit_delay=0,
+            max_retries=2,
+            retry_delay=1.0,
+        )
+
+    msg = str(exc_info.value)
+    assert "SANGER_CLI_EMAIL" in msg
+    assert DEFAULT_BLAST_EMAIL in msg
+    assert "fair-use" in msg.lower()
+    assert sleeps == [1.0, 2.0]
+
+
+def test_run_blast_batch_ebi_short_circuits_on_rate_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sanger_cli.blast_excel import BlastHit, run_blast_batch
+    from sanger_cli.blast_providers import EbiRateLimitError
+
+    monkeypatch.setenv("SANGER_CLI_NO_CACHE", "1")
+    calls: List[str] = []
+    sample_hit = BlastHit(
+        rank=1,
+        accession="LC123456",
+        species="Bacillus subtilis",
+        strain="168",
+        identity_pct=99.0,
+        query_cover_pct=100.0,
+        evalue="1e-50",
+        bit_score=200.0,
+        align_len=40,
+        mismatches=0,
+        gaps=0,
+        hit_def="Bacillus subtilis strain 168",
+    )
+
+    def _fake_query_provider(sequence: str, **kwargs: Any):
+        calls.append(sequence)
+        if len(calls) == 1:
+            return [sample_hit]
+        raise EbiRateLimitError("EMBL-EBI BLAST HTTP 400 (fair-use / rate-limit block): blocked")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.query_provider", _fake_query_provider)
+
+    samples = [
+        ("S1", "A" * 40),
+        ("S2", "C" * 40),
+        ("S3", "G" * 40),
+        ("S4", "T" * 40),
+    ]
+    out_xlsx = tmp_path / "ebi_short_circuit.xlsx"
+    results, _ = run_blast_batch(samples, out_xlsx, provider="ebi")
+
+    assert len(calls) == 2
+    assert len(results) == 4
+    assert results[0].error is None
+    assert len(results[0].hits) == 1
+    for res in results[1:]:
+        assert res.error is not None
+        assert "fair-use / rate-limit block" in res.error
+        assert res.hits == []
+
 
 
 
