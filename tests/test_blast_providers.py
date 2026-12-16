@@ -32,6 +32,8 @@ from sanger_cli.blast_providers import (
     query_ebi,
     query_ezbiocloud,
     query_local_db,
+    query_provider,
+    query_rnacentral,
     remove_custom_database,
     save_db_path,
     save_email,
@@ -216,20 +218,29 @@ def test_query_ebi_submit_poll_result(monkeypatch: pytest.MonkeyPatch) -> None:
     assert hits[0].species == "Bacillus subtilis"
     assert hits[0].strain == "168"
     assert captured_posts[0]["data"]["database"] == "em_all"
+    assert captured_posts[0]["data"]["task"] == "megablast"
     assert captured_posts[0]["data"]["alignments"] == "10"
     assert captured_posts[0]["data"]["scores"] == "10"
 
 
 def test_ebi_provider_databases_and_legacy_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
     ebi_spec = PROVIDER_MAP["ebi"]
-    assert ebi_spec.default_db == "em_all"
-    assert ebi_spec.sub_dbs == ("em_all", "em_pro", "em_fun", "em_pln", "em_ncr_std")
+    assert ebi_spec.default_db == "em_ncr_std_pro"
+    assert ebi_spec.sub_dbs == (
+        "em_ncr_std_pro",
+        "em_std_pro",
+        "em_ncr_std_fun",
+        "em_std_fun",
+        "em_std_pln",
+        "em_all",
+    )
 
     monkeypatch.setattr("sanger_cli.blast_providers.time.sleep", lambda _s: None)
     submitted_dbs: List[str] = []
 
     def _fake_post(_url: str, data: Dict[str, Any], **_kw: Any) -> _FakeResponse:
         submitted_dbs.append(data["database"])
+        assert data["task"] == "megablast"
         return _FakeResponse(text="ncbiblast-R20261215-002")
 
     def _fake_get(url: str, **_kw: Any) -> _FakeResponse:
@@ -247,9 +258,67 @@ def test_ebi_provider_databases_and_legacy_aliases(monkeypatch: pytest.MonkeyPat
         ("ena_rRNA", "em_ncr_std"),
         ("em_rel_std", "em_all"),
         ("em_pro", "em_pro"),
+        ("em_fun", "em_fun"),
+        ("em_pln", "em_pln"),
+        ("em_ncr_std", "em_ncr_std"),
+        ("em_ncr_std_pro", "em_ncr_std_pro"),
     ]:
         query_ebi("ACGT" * 25, database=legacy, poll_interval=0, submit_delay=0)
         assert submitted_dbs[-1] == expected
+
+
+def test_query_ebi_poll_recovers_from_transient_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    import requests as _requests
+
+    sig = inspect.signature(query_ebi)
+    assert sig.parameters["timeout"].default == 60
+    assert sig.parameters["max_wait_seconds"].default == 600
+
+    monkeypatch.setattr("sanger_cli.blast_providers.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.post",
+        lambda *_a, **_kw: _FakeResponse(text="ncbiblast-R20261216-POLL"),
+    )
+
+    # 3 consecutive transient errors, then RUNNING, then FINISHED -> recovers cleanly
+    poll_events = iter(
+        [
+            _requests.exceptions.ReadTimeout("timed out 1"),
+            _requests.exceptions.ConnectionError("conn reset 2"),
+            _requests.exceptions.ReadTimeout("timed out 3"),
+            _FakeResponse(text="RUNNING"),
+            _requests.exceptions.ReadTimeout("timed out after reset"),
+            _FakeResponse(text="FINISHED"),
+        ]
+    )
+
+    def _fake_get(url: str, **_kw: Any) -> _FakeResponse:
+        if "/status/" in url:
+            ev = next(poll_events)
+            if isinstance(ev, Exception):
+                raise ev
+            return ev
+        if "/result/" in url:
+            return _FakeResponse(text=_SAMPLE_BLAST_XML)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.get", _fake_get)
+    hits = query_ebi("ACGT" * 25, poll_interval=0, submit_delay=0)
+    assert len(hits) == 1
+    assert hits[0].accession == "LC123456"
+
+    # 4 consecutive ReadTimeout errors -> fails by re-raising ReadTimeout
+    def _always_timeout(url: str, **_kw: Any) -> _FakeResponse:
+        if "/status/" in url:
+            raise _requests.exceptions.ReadTimeout("persistent timeout")
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.get", _always_timeout)
+    with pytest.raises(_requests.exceptions.ReadTimeout, match="persistent timeout"):
+        query_ebi("ACGT" * 25, poll_interval=0, submit_delay=0)
 
 
 @pytest.mark.parametrize(
@@ -421,6 +490,8 @@ def test_parallel_run_blast_batch_preserves_order_and_uses_workers(
     assert compute_workers("ebi", 10) == 1
     assert compute_workers("ebi", 2) == 1
     assert compute_workers("ebi", 10, workers=3) == 3
+    assert compute_workers("rnacentral", 10) == 2
+    assert compute_workers("rnacentral", 1) == 1
 
     monkeypatch.setattr("sanger_cli.blast_providers.shutil.which", lambda _b: None)
     monkeypatch.setattr("sanger_cli._backend.is_rust_active", lambda: False)
@@ -1151,7 +1222,7 @@ def test_menu_blast_ebi_subdb_descriptions(
     monkeypatch.setattr(cli_mod, "_format_blast_summary", lambda *_a, **_kw: "OK")
     monkeypatch.setattr(cli_mod, "prompt_save_txt", lambda *_a, **_kw: None)
 
-    # Select ebi provider, sub-db #2 (em_pro), hits=5, default xlsx
+    # Select ebi provider, sub-db #2 (em_std_pro), hits=5, default xlsx
     inputs = iter([str(ebi_idx), "2", "5", ""])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
 
@@ -1162,15 +1233,34 @@ def test_menu_blast_ebi_subdb_descriptions(
         set_lang("tr")
 
     out_tr = capsys.readouterr().out
-    assert "  1. em_all (Tüm ENA Nükleotid Dizileri)" in out_tr
-    assert "  2. em_pro (Prokaryotlar: Bakteri & Arke)" in out_tr
-    assert "  3. em_fun (Mantarlar / Fungi)" in out_tr
-    assert "  4. em_pln (Bitkiler / Plants)" in out_tr
-    assert "  5. em_ncr_std (Kodlamayan RNA / rRNA / tRNA)" in out_tr
+    assert (
+        "  1. em_ncr_std_pro (Nükleotid / rRNA | Prokaryot 16S/23S rRNA (Protein değil) — Yüksek detay, Çok Hızlı)"
+        in out_tr
+    )
+    assert (
+        "  2. em_std_pro (Nükleotid / Genom | Prokaryot Standart Dizileri: Bakteri & Arke (Protein değil) — Geniş kapsam, Hızlı)"
+        in out_tr
+    )
+    assert (
+        "  3. em_ncr_std_fun (Nükleotid / rRNA | Mantar rRNA / Kodlamayan RNA (Protein değil) — Yüksek detay, Çok Hızlı)"
+        in out_tr
+    )
+    assert (
+        "  4. em_std_fun (Nükleotid / Genom | Mantar Standart Dizileri: Fungi (Protein değil) — Geniş kapsam, Hızlı)"
+        in out_tr
+    )
+    assert (
+        "  5. em_std_pln (Nükleotid / Genom | Bitki Standart Dizileri: Plants (Protein değil) — Geniş kapsam, Hızlı)"
+        in out_tr
+    )
+    assert (
+        "  6. em_all (Nükleotid / Tüm Genomlar | Tüm ENA Nükleotid Arşivi (Protein değil) — En geniş kapsam, Yavaş)"
+        in out_tr
+    )
     assert captured_batch_calls[-1]["provider"] == "ebi"
-    assert captured_batch_calls[-1]["database"] == "em_pro"
+    assert captured_batch_calls[-1]["database"] == "em_std_pro"
 
-    # Also verify English descriptions and em_all selection
+    # Also verify English descriptions and default (em_ncr_std_pro) selection
     inputs_en = iter([str(ebi_idx), "1", "5", ""])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs_en))
     set_lang("en")
@@ -1180,12 +1270,251 @@ def test_menu_blast_ebi_subdb_descriptions(
         set_lang("tr")
 
     out_en = capsys.readouterr().out
-    assert "  1. em_all (All ENA Nucleotide Sequences)" in out_en
-    assert "  2. em_pro (Prokaryotes: Bacteria & Archaea)" in out_en
-    assert "  3. em_fun (Fungi)" in out_en
-    assert "  4. em_pln (Plants)" in out_en
-    assert "  5. em_ncr_std (Non-coding RNA / rRNA / tRNA)" in out_en
-    assert captured_batch_calls[-1]["database"] == "em_all"
+    assert (
+        "  1. em_ncr_std_pro (Nucleotide / rRNA | Prokaryote 16S/23S rRNA (Not protein) — High detail, Fastest)"
+        in out_en
+    )
+    assert (
+        "  2. em_std_pro (Nucleotide / Genome | Prokaryote Standard Sequences: Bacteria & Archaea (Not protein) — Broad coverage, Fast)"
+        in out_en
+    )
+    assert (
+        "  3. em_ncr_std_fun (Nucleotide / rRNA | Fungal rRNA / Non-coding RNA (Not protein) — High detail, Fastest)"
+        in out_en
+    )
+    assert (
+        "  4. em_std_fun (Nucleotide / Genome | Fungal Standard Sequences: Fungi (Not protein) — Broad coverage, Fast)"
+        in out_en
+    )
+    assert (
+        "  5. em_std_pln (Nucleotide / Genome | Plant Standard Sequences: Plants (Not protein) — Broad coverage, Fast)"
+        in out_en
+    )
+    assert (
+        "  6. em_all (Nucleotide / All Genomes | Full ENA Nucleotide Archive (Not protein) — Widest coverage, Slow)"
+        in out_en
+    )
+    assert captured_batch_calls[-1]["database"] == "em_ncr_std_pro"
+
+
+def test_format_blast_summary_title_is_provider_neutral(tmp_path: Path) -> None:
+    from sanger_cli import cli as cli_mod
+
+    i18n.set_lang("tr")
+    summary_tr = cli_mod._format_blast_summary([], tmp_path / "out.xlsx", "EMBL-EBI (em_ncr_std_pro)", None)
+    assert "SANGER-CLI BLAST TOP-10 OZETI" in summary_tr
+    assert "NCBI BLAST" not in summary_tr
+
+    i18n.set_lang("en")
+    summary_en = cli_mod._format_blast_summary([], tmp_path / "out.xlsx", "EMBL-EBI (em_ncr_std_pro)", None)
+    assert "SANGER-CLI BLAST TOP-10 SUMMARY" in summary_en
+    assert "NCBI BLAST" not in summary_en
+
+
+def test_blast_subdb_descriptions_complete_and_enriched() -> None:
+    from sanger_cli.blast_providers import get_all_providers
+    from sanger_cli.i18n import EN, TR
+
+    assert set(TR.keys()) == set(EN.keys())
+
+    expected_keys = {
+        *(
+            f"blast.subdb.ebi.{db}"
+            for db in (
+                "em_ncr_std_pro",
+                "em_std_pro",
+                "em_ncr_std_fun",
+                "em_std_fun",
+                "em_std_pln",
+                "em_all",
+                "em_pro",
+                "em_fun",
+                "em_pln",
+                "em_ncr_std",
+            )
+        ),
+        *(
+            f"blast.subdb.bold.{db}"
+            for db in ("COX1", "COX1_SPECIES", "COX1_SPECIES_PUBLIC", "ITS", "RBCL", "MATK")
+        ),
+        *(f"blast.subdb.rnacentral.{db}" for db in ("whitelist-rrna-0", "all")),
+    }
+    for spec in get_all_providers():
+        if spec.key in ("bold", "ebi", "rnacentral"):
+            for db in spec.sub_dbs:
+                expected_keys.add(f"blast.subdb.{spec.key}.{db}")
+
+    for key in sorted(expected_keys):
+        assert key in TR, f"Missing TR key: {key}"
+        assert key in EN, f"Missing EN key: {key}"
+        if key.startswith("blast.subdb.rnacentral."):
+            assert TR[key].strip()
+            assert EN[key].strip()
+        else:
+            assert "Nükleotid" in TR[key]
+            assert "Protein değil" in TR[key]
+            assert "Nucleotide" in EN[key]
+            assert "Not protein" in EN[key]
+
+
+def test_rnacentral_provider_slot_and_subdbs() -> None:
+    keys = [spec.key for spec in PROVIDERS]
+    assert "ddbj" not in keys
+    assert keys[3] == "rnacentral"
+    spec = PROVIDER_MAP["rnacentral"]
+    assert spec.default_db == "whitelist-rrna-0"
+    assert spec.sub_dbs == ("whitelist-rrna-0", "all")
+    assert spec.is_local is False
+
+
+def test_query_rnacentral_submit_poll_and_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    post_calls: List[Dict[str, Any]] = []
+    get_urls: List[str] = []
+    poll_statuses = iter(["pending", "success"])
+
+    def _fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+        post_calls.append({"url": url, "json": kwargs.get("json")})
+        return _FakeResponse(text="{}", json_data={"job_id": "rna-job-42"})
+
+    def _fake_get(url: str, **_kwargs: Any) -> _FakeResponse:
+        get_urls.append(url)
+        if "/job-status/" in url:
+            return _FakeResponse(text="{}", json_data={"status": next(poll_statuses)})
+        if "/job-results/" in url:
+            return _FakeResponse(
+                text="{}",
+                json_data={
+                    "entries": [
+                        {
+                            "rnacentral_id": "URS0000123456_562",
+                            "description": "Escherichia coli 16S ribosomal RNA",
+                            "identity": 0.985,
+                            "e_value": 1e-45,
+                            "score": 320.5,
+                            "alignment_length": 200,
+                            "match_count": 197,
+                            "gap_count": 1,
+                            "query_coverage": 0.99,
+                        },
+                        {
+                            "rnacentral_id": "URS0000654321_9606",
+                            "description": "Homo sapiens 18S ribosomal RNA",
+                            "identity": 94.2,
+                            "e_value": 2e-30,
+                            "score": 210.0,
+                            "alignment_length": 180,
+                            "match_count": 170,
+                            "gap_count": 2,
+                            "query_coverage": 95.5,
+                        },
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected GET URL: {url}")
+
+    monkeypatch.setattr("sanger_cli.blast_providers._http_post", _fake_post)
+    monkeypatch.setattr("sanger_cli.blast_providers._http_get", _fake_get)
+
+    hits = query_rnacentral(
+        "ACGT" * 25,
+        database="whitelist-rrna-0",
+        hitlist_size=5,
+        poll_interval=0,
+    )
+    assert len(post_calls) == 1
+    assert post_calls[0]["url"].endswith("/submit-job")
+    assert post_calls[0]["json"] == {
+        "sequence": "ACGT" * 25,
+        "databases": ["whitelist-rrna-0"],
+        "rna_type_routing": True,
+    }
+    assert any("/job-status/rna-job-42" in u for u in get_urls)
+    assert any("/job-results/rna-job-42?size=5" in u for u in get_urls)
+
+    assert len(hits) == 2
+    assert hits[0].accession == "URS0000123456_562"
+    assert hits[0].species == "Escherichia coli"
+    assert hits[0].identity_pct == 98.5
+    assert hits[0].query_cover_pct == 99.0
+    assert hits[0].bit_score == 320.5
+    assert hits[0].align_len == 200
+    assert hits[0].gaps == 1
+    assert hits[0].mismatches == 2
+
+    assert hits[1].accession == "URS0000654321_9606"
+    assert hits[1].species == "Homo sapiens"
+    assert hits[1].identity_pct == 94.2
+    assert hits[1].query_cover_pct == 95.5
+
+
+def test_query_rnacentral_all_db_and_provider_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_payloads: List[Dict[str, Any]] = []
+
+    def _fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+        seen_payloads.append(kwargs.get("json", {}))
+        return _FakeResponse(text="{}", json_data={"job_id": "rna-all-1"})
+
+    def _fake_get(url: str, **_kwargs: Any) -> _FakeResponse:
+        if "/job-status/" in url:
+            return _FakeResponse(text="{}", json_data={"status": "partial_success"})
+        return _FakeResponse(
+            text="{}",
+            json_data={
+                "entries": [
+                    {
+                        "rnacentral_id": "URS0000999999",
+                        "description": "Bacillus subtilis 16S rRNA",
+                        "identity": 99.0,
+                        "e_value": 0.0,
+                        "score": 400.0,
+                        "alignment_length": 100,
+                        "match_count": 99,
+                        "gap_count": 0,
+                        "query_coverage": 100.0,
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr("sanger_cli.blast_providers._http_post", _fake_post)
+    monkeypatch.setattr("sanger_cli.blast_providers._http_get", _fake_get)
+    monkeypatch.setenv("SANGER_CLI_NO_CACHE", "1")
+
+    hits = query_provider("ACGT" * 25, provider="rnacentral", database="all", hitlist_size=3)
+    assert len(hits) == 1
+    assert seen_payloads[0]["databases"] == []
+    assert seen_payloads[0]["rna_type_routing"] is True
+
+
+def test_query_rnacentral_errors_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    # HTTP 429 rate limit
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers._http_post",
+        lambda *_a, **_kw: _FakeResponse(status_code=429, text="Too Many Requests"),
+    )
+    with pytest.raises(RuntimeError, match="429"):
+        query_rnacentral("ACGT" * 25, poll_interval=0)
+
+    # Job failed status
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers._http_post",
+        lambda *_a, **_kw: _FakeResponse(text="{}", json_data={"job_id": "rna-err-1"}),
+    )
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers._http_get",
+        lambda *_a, **_kw: _FakeResponse(text="{}", json_data={"status": "failed"}),
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        query_rnacentral("ACGT" * 25, poll_interval=0)
+
+    # Timeout
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers._http_get",
+        lambda *_a, **_kw: _FakeResponse(text="{}", json_data={"status": "running"}),
+    )
+    with pytest.raises(RuntimeError, match="timed out"):
+        query_rnacentral("ACGT" * 25, poll_interval=0, max_wait_seconds=2)
+
 
 
 

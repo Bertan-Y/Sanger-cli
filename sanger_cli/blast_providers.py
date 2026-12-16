@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import requests
 
 from . import _backend
+from . import blast_excel as _blast_excel
 
 from .blast_excel import (
     SUPPORTED_DATABASES,
@@ -36,11 +37,12 @@ from .i18n import get_config_dir, load_config, save_config, t
 BOLD_API_URL = "https://v4.boldsystems.org/index.php/API_Public/sequence"
 EBI_BLAST_BASE_URL = "https://www.ebi.ac.uk/Tools/services/rest/ncbiblast"
 DDBJ_BLAST_URL = "https://blast.ddbj.nig.ac.jp/api/blast"
+RNACENTRAL_SEARCH_URL = "https://sequence-search.rnacentral.org/api"
 EZBIOCLOUD_API_URL = "https://api.ezbiocloud.net/v1/identify"
 DEFAULT_BLAST_EMAIL = "sanger-cli@example.org"
 
 LOCAL_PROVIDERS = frozenset({"unite", "silva", "gtdb"})
-REMOTE_PROVIDERS = frozenset({"ncbi", "bold", "ebi", "ddbj", "ezbiocloud"})
+REMOTE_PROVIDERS = frozenset({"ncbi", "bold", "ebi", "rnacentral", "ezbiocloud"})
 
 _COMPLEMENT = str.maketrans(
     "ACGTUacgtuNnRrYySsWwKkMmBbVvDdHh",
@@ -54,8 +56,7 @@ _RUST_INDEX_LOCK = threading.Lock()
 
 _ORIG_REQUESTS_GET = requests.get
 _ORIG_REQUESTS_POST = requests.post
-_HTTP_SESSION: Optional[requests.Session] = None
-_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION_LOCAL = threading.local()
 
 _EBI_SUBMIT_LOCK = threading.Lock()
 _EBI_LAST_SUBMIT_TS: float = 0.0
@@ -66,13 +67,12 @@ class EbiRateLimitError(RuntimeError):
 
 
 def _get_http_session() -> requests.Session:
-    """Return a module-level thread-safe requests.Session for connection pooling."""
-    global _HTTP_SESSION
-    if _HTTP_SESSION is None:
-        with _HTTP_SESSION_LOCK:
-            if _HTTP_SESSION is None:
-                _HTTP_SESSION = requests.Session()
-    return _HTTP_SESSION
+    """Return a per-thread requests.Session for thread-safe connection pooling."""
+    session = getattr(_HTTP_SESSION_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _HTTP_SESSION_LOCAL.session = session
+    return session
 
 
 def _http_get(url: str, **kwargs: Any) -> requests.Response:
@@ -113,8 +113,16 @@ def _ensure_cache_table(conn: sqlite3.Connection) -> None:
     )
 
 
-def _make_cache_key(provider: str, database: str, clean_seq: str, hitlist_size: int) -> str:
-    raw = f"{provider}|{database}|{clean_seq}|{hitlist_size}".encode("utf-8")
+def _make_cache_key(
+    provider: str,
+    database: str,
+    clean_seq: str,
+    hitlist_size: int,
+    entrez_query: Optional[str] = None,
+) -> str:
+    raw = (
+        f"{provider}|{database}|{hitlist_size}|{(entrez_query or '').strip()}|{clean_seq}"
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -211,19 +219,26 @@ PROVIDERS: Tuple[ProviderSpec, ...] = (
     ),
     ProviderSpec(
         key="ebi",
-        default_db="em_all",
-        sub_dbs=("em_all", "em_pro", "em_fun", "em_pln", "em_ncr_std"),
+        default_db="em_ncr_std_pro",
+        sub_dbs=(
+            "em_ncr_std_pro",
+            "em_std_pro",
+            "em_ncr_std_fun",
+            "em_std_fun",
+            "em_std_pln",
+            "em_all",
+        ),
         is_local=False,
         name_key="blast.prov.ebi.name",
         desc_key="blast.prov.ebi.desc",
     ),
     ProviderSpec(
-        key="ddbj",
-        default_db="ddbjall",
-        sub_dbs=("ddbjall", "16S"),
+        key="rnacentral",
+        default_db="whitelist-rrna-0",
+        sub_dbs=("whitelist-rrna-0", "all"),
         is_local=False,
-        name_key="blast.prov.ddbj.name",
-        desc_key="blast.prov.ddbj.desc",
+        name_key="blast.prov.rnacentral.name",
+        desc_key="blast.prov.rnacentral.desc",
     ),
     ProviderSpec(
         key="unite",
@@ -417,6 +432,8 @@ def compute_workers(
         return min(num_samples, max(1, cpu))
     if provider == "ebi":
         return 1
+    if provider == "rnacentral":
+        return min(num_samples, 2)
     return min(num_samples, max(2, min(8, cpu)))
 
 
@@ -793,7 +810,12 @@ def _is_blast_db(db_path: str) -> bool:
     return any(Path(f"{db_path}{ext}").exists() for ext in _BLAST_DB_EXTS)
 
 
-def _parse_blast6_tsv(tsv_text: str, provider: str, max_hits: int) -> List[BlastHit]:
+def _parse_blast6_tsv(
+    tsv_text: str,
+    provider: str,
+    max_hits: int,
+    query_len: Optional[int] = None,
+) -> List[BlastHit]:
     hits: List[BlastHit] = []
     for idx, line in enumerate(tsv_text.splitlines(), 1):
         if idx > max_hits or not line.strip():
@@ -810,7 +832,8 @@ def _parse_blast6_tsv(tsv_text: str, provider: str, max_hits: int) -> List[Blast
         qend = int(float(cols[7]))
         evalue = cols[10].strip()
         bit_score = round(float(cols[11]), 1)
-        qcov = round(min(100.0, (abs(qend - qstart) + 1) / max(1, align_len) * 100.0), 2)
+        denom = max(1, query_len if query_len is not None and query_len > 0 else align_len)
+        qcov = round(min(100.0, (abs(qend - qstart) + 1) / denom * 100.0), 2)
         acc, species, strain, hit_def = parse_fasta_header(sseqid, provider=provider)
         hits.append(
             BlastHit(
@@ -869,7 +892,18 @@ def query_local_db(
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode == 0 and "<BlastOutput>" in proc.stdout:
-                return _parse_blast_xml(proc.stdout, max_hits=hitlist_size)
+                hits = _parse_blast_xml(proc.stdout, max_hits=hitlist_size)
+                if provider in LOCAL_PROVIDERS:
+                    for hit in hits:
+                        header_src = hit.hit_def or hit.accession
+                        acc, species, strain, hit_def = parse_fasta_header(
+                            header_src, provider=provider
+                        )
+                        hit.accession = acc
+                        hit.species = species
+                        hit.strain = strain
+                        hit.hit_def = hit_def
+                return hits
 
     vsearch_bin = shutil.which("vsearch")
     if vsearch_bin and p.is_file():
@@ -899,6 +933,7 @@ def query_local_db(
                     out_tsv.read_text(encoding="utf-8", errors="replace"),
                     provider=provider,
                     max_hits=hitlist_size,
+                    query_len=len(clean_seq),
                 )
 
     if not p.is_file():
@@ -1111,19 +1146,19 @@ def _raise_for_ebi_status(resp: Any) -> None:
 
 def query_ebi(
     sequence: str,
-    database: str = "em_all",
+    database: str = "em_ncr_std_pro",
     hitlist_size: int = 10,
     email: Optional[str] = None,
     poll_interval: int = 5,
-    max_wait_seconds: int = 300,
-    timeout: int = 30,
+    max_wait_seconds: int = 600,
+    timeout: int = 60,
     submit_delay: Optional[float] = None,
     max_retries: int = 2,
     retry_delay: Optional[float] = None,
 ) -> List[BlastHit]:
     """Submit sequence to EMBL-EBI NCBI BLAST REST API, poll status, and parse XML."""
     clean_seq = _clean_sequence(sequence)
-    db_key = (database or "em_all").strip()
+    db_key = (database or "em_ncr_std_pro").strip()
     resolved_db = _EBI_DB_ALIASES.get(db_key, db_key)
     limit_str = _snap_ebi_limit(hitlist_size)
     resolved_email = (email or "").strip() or get_saved_email()
@@ -1140,6 +1175,7 @@ def query_ebi(
             data={
                 "email": resolved_email,
                 "program": "blastn",
+                "task": "megablast",
                 "stype": "dna",
                 "sequence": clean_seq,
                 "database": resolved_db,
@@ -1170,9 +1206,20 @@ def query_ebi(
         raise RuntimeError("EMBL-EBI BLAST job ID alınamadı.")
 
     elapsed = 0
+    consecutive_poll_errors = 0
+    max_consecutive_poll_errors = 3
     while elapsed <= max_wait_seconds:
-        st_resp = _http_get(f"{EBI_BLAST_BASE_URL}/status/{job_id}", timeout=timeout)
-        _raise_for_ebi_status(st_resp)
+        try:
+            st_resp = _http_get(f"{EBI_BLAST_BASE_URL}/status/{job_id}", timeout=timeout)
+            _raise_for_ebi_status(st_resp)
+            consecutive_poll_errors = 0
+        except requests.exceptions.RequestException:
+            consecutive_poll_errors += 1
+            if consecutive_poll_errors > max_consecutive_poll_errors:
+                raise
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            continue
         status = st_resp.text.strip().upper()
         if status == "FINISHED":
             xml_resp = _http_get(
@@ -1201,7 +1248,10 @@ def _parse_json_hits(records: Sequence[Dict[str, Any]], qlen: int, hitlist_size:
             if not strain_raw:
                 strain_raw = parsed_strain
         id_pct = round(float(rec.get("identity_pct") or rec.get("similarity") or rec.get("identity") or 0.0), 2)
-        cov_pct = round(float(rec.get("query_cover_pct") or rec.get("coverage") or 100.0), 2)
+        raw_cov = rec.get("query_cover_pct")
+        if raw_cov is None:
+            raw_cov = rec.get("coverage")
+        cov_pct = round(float(raw_cov if raw_cov is not None else 100.0), 2)
         evalue = str(rec.get("evalue") or "0.0")
         bit_score = round(float(rec.get("bit_score") or rec.get("bitscore") or 0.0), 1)
         align_len = int(rec.get("align_len") or qlen)
@@ -1298,6 +1348,130 @@ def query_ddbj(
         elapsed += poll_interval
 
     raise TimeoutError(f"DDBJ BLAST zaman aşımı ({max_wait_seconds}s, job={job_id}).")
+
+
+def _rnacentral_request(method: str, url: str, **kwargs: Any) -> requests.Response:
+    """Execute an HTTP request against RNAcentral Sequence Search API."""
+    fn = _http_post if method.upper() == "POST" else _http_get
+    try:
+        resp = fn(url, **kwargs)
+    except requests.exceptions.RequestException as exc:
+        raise RuntimeError(f"RNAcentral Sequence Search API unreachable: {exc}") from exc
+    if resp.status_code == 429:
+        raise RuntimeError(
+            "RNAcentral Sequence Search rate limit exceeded (HTTP 429). Please retry later."
+        )
+    try:
+        resp.raise_for_status()
+    except requests.exceptions.RequestException as exc:
+        raise RuntimeError(f"RNAcentral Sequence Search HTTP error: {exc}") from exc
+    return resp
+
+
+def query_rnacentral(
+    sequence: str,
+    database: str = "whitelist-rrna-0",
+    hitlist_size: int = 10,
+    poll_interval: int = 3,
+    max_wait_seconds: int = 300,
+    timeout: int = 30,
+) -> List[BlastHit]:
+    """Query RNAcentral Sequence Search REST API and return BlastHit list."""
+    clean_seq = _clean_sequence(sequence)
+    db = (database or "whitelist-rrna-0").strip()
+    submit_payload: Dict[str, Any] = {
+        "sequence": clean_seq,
+        "databases": [] if db == "all" else [db],
+        "rna_type_routing": True,
+    }
+    resp = _rnacentral_request(
+        "POST",
+        f"{RNACENTRAL_SEARCH_URL}/submit-job",
+        json=submit_payload,
+        timeout=timeout,
+    )
+    submit_data = resp.json()
+    job_id = submit_data.get("job_id") if isinstance(submit_data, dict) else None
+    if not job_id:
+        raise RuntimeError("RNAcentral Sequence Search response missing job_id.")
+
+    elapsed = 0
+    step = poll_interval if poll_interval > 0 else 1
+    while elapsed <= max_wait_seconds:
+        st_resp = _rnacentral_request(
+            "GET",
+            f"{RNACENTRAL_SEARCH_URL}/job-status/{job_id}",
+            timeout=timeout,
+        )
+        st_json = st_resp.json()
+        status = str(st_json.get("status", "")).lower() if isinstance(st_json, dict) else ""
+        if status in ("success", "partial_success"):
+            break
+        if status in ("error", "failed"):
+            raise RuntimeError(
+                f"RNAcentral Sequence Search job failed (status={status}, job={job_id})."
+            )
+        if poll_interval > 0:
+            time.sleep(poll_interval)
+        elapsed += step
+    else:
+        raise RuntimeError(
+            f"RNAcentral Sequence Search timed out after {max_wait_seconds}s (job={job_id})."
+        )
+
+    res_resp = _rnacentral_request(
+        "GET",
+        f"{RNACENTRAL_SEARCH_URL}/job-results/{job_id}?size={hitlist_size}",
+        timeout=timeout,
+    )
+    res_json = res_resp.json()
+    entries = res_json.get("entries", []) if isinstance(res_json, dict) else []
+
+    hits: List[BlastHit] = []
+    for idx, entry in enumerate(entries[:hitlist_size], 1):
+        acc = str(entry.get("rnacentral_id") or "-").strip() or "-"
+        desc = str(entry.get("description") or "").strip()
+        species, strain = parse_species_and_strain(desc)
+        if species == "-" and desc:
+            tokens = desc.split()
+            species = " ".join(tokens[:2]) if len(tokens) >= 2 else tokens[0]
+
+        raw_id = float(entry.get("identity") or 0.0)
+        id_pct = round(raw_id * 100.0 if raw_id <= 1.0 else raw_id, 2)
+
+        raw_cov = entry.get("query_coverage")
+        qcov_val = float(raw_cov) if raw_cov is not None else 0.0
+        cov_pct = round(qcov_val * 100.0 if qcov_val <= 1.0 else qcov_val, 2)
+
+        raw_eval = entry.get("e_value")
+        evalue = str(raw_eval) if raw_eval is not None else "0.0"
+        bit_score = round(float(entry.get("score") or 0.0), 1)
+        align_len = int(entry.get("alignment_length") or 0)
+        gaps = int(entry.get("gap_count") or 0)
+        match_count = entry.get("match_count")
+        mismatches = (
+            max(0, align_len - int(match_count) - gaps)
+            if (align_len > 0 and match_count is not None)
+            else 0
+        )
+
+        hits.append(
+            BlastHit(
+                rank=idx,
+                accession=acc,
+                species=species or "-",
+                strain=strain or "-",
+                identity_pct=id_pct,
+                query_cover_pct=cov_pct,
+                evalue=evalue,
+                bit_score=bit_score,
+                align_len=align_len,
+                mismatches=mismatches,
+                gaps=gaps,
+                hit_def=desc or acc,
+            )
+        )
+    return hits
 
 
 def query_ezbiocloud(
@@ -1403,6 +1577,7 @@ def query_provider(
     hitlist_size: int = 10,
     db_path: Optional[str] = None,
     api_key: Optional[str] = None,
+    email: Optional[str] = None,
 ) -> List[BlastHit]:
     """Dispatch a sequence query to the selected BLAST/identification provider."""
     prov = (provider or "ncbi").strip().lower()
@@ -1413,7 +1588,13 @@ def query_provider(
     db = database or spec.default_db
     clean_seq = _clean_sequence(sequence)
     cache_db = (db_path or spec.db_path or "").strip() if spec.is_custom and (db_path or spec.db_path) else db
-    cache_key = _make_cache_key(prov, cache_db, clean_seq, hitlist_size)
+    cache_key = _make_cache_key(
+        prov,
+        cache_db,
+        clean_seq,
+        hitlist_size,
+        entrez_query=entrez_query,
+    )
 
     cached = _cache_get(cache_key)
     if cached is not None:
@@ -1441,17 +1622,20 @@ def query_provider(
         raise ValueError(f"Özel veritabanı için yol veya API URL tanımlı değil: {provider}")
 
     if prov == "ncbi":
-        hits = blast_sequence(
+        hits = _blast_excel.blast_sequence(
             sequence,
             database=db,
             entrez_query=entrez_query,
             hitlist_size=hitlist_size,
+            email=email,
             api_key=api_key,
         )
     elif prov == "bold":
         hits = query_bold(sequence, database=db, hitlist_size=hitlist_size)
     elif prov == "ebi":
-        hits = query_ebi(sequence, database=db, hitlist_size=hitlist_size)
+        hits = query_ebi(sequence, database=db, hitlist_size=hitlist_size, email=email)
+    elif prov == "rnacentral":
+        hits = query_rnacentral(sequence, database=db, hitlist_size=hitlist_size)
     elif prov == "ddbj":
         hits = query_ddbj(sequence, database=db, hitlist_size=hitlist_size)
     elif prov == "ezbiocloud":

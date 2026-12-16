@@ -901,7 +901,7 @@ def _format_blast_summary(
     ok_cnt = sum(1 for r in results if r.hits)
     lines: List[str] = [
         "=" * 96,
-        "SANGER-CLI NCBI BLAST TOP-10 OZETI",
+        t("blast.summary.title"),
         f"Veritabanı: {db_key} | Entrez: {entrez or '-'} | Başarılı: {ok_cnt}/{len(results)}",
         f"Excel Dosyası: {saved_path}",
         "=" * 96,
@@ -999,7 +999,7 @@ def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
             entrez = "Bacteria[Organism]"
         elif org_choice == "4":
             entrez = input("Entrez filtresi: ").strip() or None
-    elif provider in ("bold", "ebi", "ddbj"):
+    elif provider in ("bold", "ebi", "rnacentral"):
         print(t("blast.menu.subdb_title", provider=prov_label))
         for i, sub_db in enumerate(spec.sub_dbs, 1):
             desc_key = f"blast.subdb.{provider}.{sub_db}"
