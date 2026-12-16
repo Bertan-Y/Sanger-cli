@@ -53,6 +53,7 @@ from .qc import (
     write_qc_reports,
 )
 from .recall import RecallParams, recall_ab1
+from .spinner import DnaSpinner
 from .assemble import assemble_pair, batch_assemble, pair_reads
 from .variant import (
     VariantCall,
@@ -75,6 +76,39 @@ def _configure_windows_console() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, OSError, ValueError):
                 pass
+
+
+def _parse_int(raw: str, default: int) -> int:
+    """Parse an integer from user input, falling back to default on empty or invalid input."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    try:
+        return int(cleaned)
+    except ValueError:
+        return default
+
+
+def _parse_float(raw: str, default: float) -> float:
+    """Parse a float from user input, falling back to default on empty or invalid input."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    try:
+        return float(cleaned)
+    except ValueError:
+        return default
+
+
+def _parse_1based_index(raw: str, length: int) -> Optional[int]:
+    """Parse a 1-based menu selection into a valid 0-based index, or None if out of bounds."""
+    try:
+        idx = int(raw.strip()) - 1
+    except ValueError:
+        return None
+    if 0 <= idx < length:
+        return idx
+    return None
 
 
 def parse_multi_selection(
@@ -378,7 +412,8 @@ def _run_and_present_qc(
         print("\n[!] Analiz edilecek .ab1 veya .fastq/.fq dosyası bulunamadı.")
         return []
 
-    results, _ = analyze_files(file_paths, thresholds=th, out_dir=work_dir, write_txt=False)
+    with DnaSpinner(f"QC ({len(file_paths)})..."):
+        results, _ = analyze_files(file_paths, thresholds=th, out_dir=work_dir, write_txt=False)
     _print_qc_table(results)
 
     passed_cnt = sum(1 for r in results if r.passed)
@@ -518,12 +553,11 @@ def _menu_qc(work_dir: Path, th: QCThresholds) -> List[SampleQC]:
         for i, p in enumerate(candidates, 1):
             print(f"  {i:>2}. {p.name}")
         sel = input(t("menu.qc.file_num_prompt")).strip()
-        try:
-            idx = int(sel) - 1
-            target = candidates[idx]
-        except (ValueError, IndexError):
+        idx = _parse_1based_index(sel, len(candidates))
+        if idx is None:
             print(t("menu.qc.invalid_file_num"))
             return []
+        target = candidates[idx]
         return _run_and_present_qc(
             [target],
             work_dir,
@@ -536,7 +570,8 @@ def _menu_qc(work_dir: Path, th: QCThresholds) -> List[SampleQC]:
 
 
 def _menu_recall(work_dir: Path, th: QCThresholds, params: RecallParams) -> None:
-    results, _ = analyze_directory(work_dir, thresholds=th, exclude_recalled=True, write_reports=False)
+    with DnaSpinner("QC..."):
+        results, _ = analyze_directory(work_dir, thresholds=th, exclude_recalled=True, write_reports=False)
     if not results:
         print(t("menu.recall.no_ab1"))
         return
@@ -573,34 +608,36 @@ def _menu_recall(work_dir: Path, th: QCThresholds, params: RecallParams) -> None
         "=" * 78,
     ]
     print(t("menu.recall.starting", count=len(indices), mode=params.start_mode))
-    for idx in indices:
-        sample = results[idx]
-        try:
-            res = recall_ab1(sample.path, params=params)
-            line1 = t(
-                "menu.recall.result_line",
-                filename=sample.filename,
-                orig_len=res.original_len,
-                rec_len=res.recalled_len,
-                rescued_len=res.rescued_len,
-                spacing=res.estimated_spacing,
-            )
-            line2 = (
-                f"      -> base_recall/{res.recalled_ab1.name}, "
-                f"base_recall/fasta/{res.recalled_fasta.name}, "
-                f"base_recall/fastq/{res.recalled_fastq.name}"
-            )
-            print(line1)
-            print(line2)
-            summary_lines.extend([line1, line2])
-            if res.rescued_fasta:
-                line3 = f"      -> base_recall/fasta/{res.rescued_fasta.name}"
-                print(line3)
-                summary_lines.append(line3)
-        except Exception as exc:
-            err_line = t("menu.recall.err_line", filename=sample.filename, err=exc)
-            print(err_line)
-            summary_lines.append(err_line)
+    with DnaSpinner(f"Base recall (0/{len(indices)})...") as spinner:
+        for pos, idx in enumerate(indices, 1):
+            sample = results[idx]
+            spinner.update(f"[{pos}/{len(indices)}] {sample.filename}")
+            try:
+                res = recall_ab1(sample.path, params=params)
+                line1 = t(
+                    "menu.recall.result_line",
+                    filename=sample.filename,
+                    orig_len=res.original_len,
+                    rec_len=res.recalled_len,
+                    rescued_len=res.rescued_len,
+                    spacing=res.estimated_spacing,
+                )
+                line2 = (
+                    f"      -> base_recall/{res.recalled_ab1.name}, "
+                    f"base_recall/fasta/{res.recalled_fasta.name}, "
+                    f"base_recall/fastq/{res.recalled_fastq.name}"
+                )
+                spinner.write_line(line1)
+                spinner.write_line(line2)
+                summary_lines.extend([line1, line2])
+                if res.rescued_fasta:
+                    line3 = f"      -> base_recall/fasta/{res.rescued_fasta.name}"
+                    spinner.write_line(line3)
+                    summary_lines.append(line3)
+            except Exception as exc:
+                err_line = t("menu.recall.err_line", filename=sample.filename, err=exc)
+                spinner.write_line(err_line)
+                summary_lines.append(err_line)
 
     summary_lines.append("=" * 78)
     prompt_save_txt("\n".join(summary_lines) + "\n", work_dir, t("menu.recall.report_file"))
@@ -641,24 +678,28 @@ def _menu_convert(work_dir: Path) -> None:
 
         if choice == "1":
             mq_raw = input(t("menu.convert.min_q_prompt")).strip()
-            min_q = int(mq_raw) if mq_raw else 0
+            min_q = _parse_int(mq_raw, 0)
             summary_lines.append(t("menu.convert.summary_ab1_fasta", min_q=min_q))
             summary_lines.append("-" * 78)
-            for idx in indices:
-                src = ab1_files[idx]
-                out = ab1_to_fasta(src, min_q=min_q)
-                line = f"  [+] {src.name} -> fasta/{out.name}"
-                print(line)
-                summary_lines.append(line)
+            with DnaSpinner(f"AB1 -> FASTA (0/{len(indices)})...") as spinner:
+                for pos, idx in enumerate(indices, 1):
+                    src = ab1_files[idx]
+                    spinner.update(f"[{pos}/{len(indices)}] {src.name}")
+                    out = ab1_to_fasta(src, min_q=min_q)
+                    line = f"  [+] {src.name} -> fasta/{out.name}"
+                    spinner.write_line(line)
+                    summary_lines.append(line)
         else:
             summary_lines.append(t("menu.convert.summary_ab1_fastq"))
             summary_lines.append("-" * 78)
-            for idx in indices:
-                src = ab1_files[idx]
-                out = ab1_to_fastq(src)
-                line = f"  [+] {src.name} -> fastq/{out.name}"
-                print(line)
-                summary_lines.append(line)
+            with DnaSpinner(f"AB1 -> FASTQ (0/{len(indices)})...") as spinner:
+                for pos, idx in enumerate(indices, 1):
+                    src = ab1_files[idx]
+                    spinner.update(f"[{pos}/{len(indices)}] {src.name}")
+                    out = ab1_to_fastq(src)
+                    line = f"  [+] {src.name} -> fastq/{out.name}"
+                    spinner.write_line(line)
+                    summary_lines.append(line)
 
     elif choice == "3":
         fa_files = sorted(
@@ -685,15 +726,17 @@ def _menu_convert(work_dir: Path) -> None:
         if not indices:
             return
         dq_raw = input(t("menu.convert.default_q_prompt")).strip()
-        default_q = int(dq_raw) if dq_raw else 40
+        default_q = _parse_int(dq_raw, 40)
         summary_lines.append(t("menu.convert.summary_fasta_fastq", default_q=default_q))
         summary_lines.append("-" * 78)
-        for idx in indices:
-            src = fa_files[idx]
-            out = fasta_to_fastq(src, default_q=default_q)
-            line = f"  [+] {src.relative_to(work_dir)} -> fastq/{out.name}"
-            print(line)
-            summary_lines.append(line)
+        with DnaSpinner(f"FASTA -> FASTQ (0/{len(indices)})...") as spinner:
+            for pos, idx in enumerate(indices, 1):
+                src = fa_files[idx]
+                spinner.update(f"[{pos}/{len(indices)}] {src.name}")
+                out = fasta_to_fastq(src, default_q=default_q)
+                line = f"  [+] {src.relative_to(work_dir)} -> fastq/{out.name}"
+                spinner.write_line(line)
+                summary_lines.append(line)
     else:
         print(t("menu.invalid_choice"))
         return
@@ -923,10 +966,8 @@ def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
         print(f"  {i}. {get_provider_label(spec.key)} ({get_provider_description(spec.key)})")
 
     prov_choice = input(t("blast.menu.provider_prompt")).strip() or "1"
-    try:
-        spec = all_providers[int(prov_choice) - 1]
-    except (ValueError, IndexError):
-        spec = all_providers[0]
+    prov_idx = _parse_1based_index(prov_choice, len(all_providers))
+    spec = all_providers[prov_idx] if prov_idx is not None else all_providers[0]
 
     provider = spec.key
     prov_label = get_provider_label(provider)
@@ -943,10 +984,8 @@ def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
             print(f"  {i}. {k} ({db_id}) - {desc}")
 
         db_choice = input(t("blast.menu.subdb_prompt")).strip() or "1"
-        try:
-            db_key = db_keys[int(db_choice) - 1]
-        except (ValueError, IndexError):
-            db_key = "nt"
+        db_idx = _parse_1based_index(db_choice, len(db_keys))
+        db_key = db_keys[db_idx] if db_idx is not None else "nt"
 
         print("\n--- Organizma Filtresi (Opsiyonel Entrez) ---")
         print("  1. Yok (Tüm organizmalar)")
@@ -970,10 +1009,8 @@ def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
             else:
                 print(f"  {i}. {sub_db}")
         db_choice = input(t("blast.menu.subdb_prompt")).strip() or "1"
-        try:
-            db_key = spec.sub_dbs[int(db_choice) - 1]
-        except (ValueError, IndexError):
-            db_key = spec.default_db
+        db_idx = _parse_1based_index(db_choice, len(spec.sub_dbs))
+        db_key = spec.sub_dbs[db_idx] if db_idx is not None else spec.default_db
     elif spec.is_custom:
         db_path = spec.db_path or None
         if not db_path and not spec.api_url:
@@ -1030,22 +1067,25 @@ def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
         )
     )
 
-    def _cb(idx: int, total: int, name: str) -> None:
-        print(t("blast.menu.querying", idx=idx, total=total, name=name))
+    with DnaSpinner(f"{prov_label} ({db_key})...") as spinner:
+        def _cb(idx: int, total: int, name: str) -> None:
+            msg = t("blast.menu.querying", idx=idx, total=total, name=name)
+            spinner.write_line(msg)
+            spinner.update(msg)
 
-    results, saved_path = run_blast_batch(
-        samples,
-        out_xlsx=out_xlsx,
-        database=db_key,
-        entrez_query=entrez,
-        hitlist_size=hitlist_size,
-        progress_cb=_cb,
-        qc_map=qc_map,
-        provider=provider,
-        db_path=db_path,
-        api_key=api_key,
-        workers=effective_workers,
-    )
+        results, saved_path = run_blast_batch(
+            samples,
+            out_xlsx=out_xlsx,
+            database=db_key,
+            entrez_query=entrez,
+            hitlist_size=hitlist_size,
+            progress_cb=_cb,
+            qc_map=qc_map,
+            provider=provider,
+            db_path=db_path,
+            api_key=api_key,
+            workers=effective_workers,
+        )
     summary_text = _format_blast_summary(results, saved_path, f"{prov_label} ({db_key})", entrez)
     print("\n" + summary_text)
     prompt_save_txt(summary_text, work_dir, "blast_top10_ozeti.txt")
@@ -1315,9 +1355,9 @@ def _menu_assemble(work_dir: Path) -> None:
         return
 
     raw_ov = input(t("menu.assemble.overlap_prompt")).strip()
-    min_overlap = int(raw_ov) if raw_ov else 20
+    min_overlap = _parse_int(raw_ov, 20)
     raw_id = input(t("menu.assemble.identity_prompt")).strip()
-    min_identity = float(raw_id) if raw_id else 0.75
+    min_identity = _parse_float(raw_id, 0.75)
     raw_out = input(t("menu.assemble.out_dir_prompt")).strip()
     out_dir = (Path(raw_out).expanduser() if raw_out else (work_dir / "consensus"))
     if not out_dir.is_absolute():
@@ -1330,13 +1370,14 @@ def _menu_assemble(work_dir: Path) -> None:
             resolved = _resolve_input_files([fwd_raw, rev_raw], work_dir)
             if resolved is None:
                 return
-            res = assemble_pair(
-                resolved[0],
-                resolved[1],
-                out_dir=out_dir,
-                min_overlap=min_overlap,
-                min_identity=min_identity,
-            )
+            with DnaSpinner(f"{resolved[0].name} + {resolved[1].name}..."):
+                res = assemble_pair(
+                    resolved[0],
+                    resolved[1],
+                    out_dir=out_dir,
+                    min_overlap=min_overlap,
+                    min_identity=min_identity,
+                )
             print(
                 t(
                     "menu.assemble.done_pair",
@@ -1347,12 +1388,13 @@ def _menu_assemble(work_dir: Path) -> None:
                 )
             )
         else:
-            results = batch_assemble(
-                work_dir,
-                out_dir=out_dir,
-                min_overlap=min_overlap,
-                min_identity=min_identity,
-            )
+            with DnaSpinner("F+R assembly..."):
+                results = batch_assemble(
+                    work_dir,
+                    out_dir=out_dir,
+                    min_overlap=min_overlap,
+                    min_identity=min_identity,
+                )
             if not results:
                 print(t("menu.assemble.no_pairs"))
                 return
@@ -1381,11 +1423,12 @@ def _menu_variant(work_dir: Path) -> None:
         if sample_files is None:
             return
     else:
+        variant_exts = {".ab1", ".fastq", ".fq"} | set(FASTA_EXTENSIONS)
         sample_files = sorted(
             p
             for p in work_dir.iterdir()
             if p.is_file()
-            and p.suffix.lower() in {".ab1", ".fastq", ".fq", ".fasta", ".fa", ".fna"}
+            and p.suffix.lower() in variant_exts
             and p.resolve() != ref_cand.resolve()
         )
     if not sample_files:
@@ -1402,17 +1445,20 @@ def _menu_variant(work_dir: Path) -> None:
 
     try:
         variants_by_sample: Dict[str, List[VariantCall]] = {}
-        for src in sample_files:
-            calls = call_variants_from_file(src, ref_cand)
-            sample_name = src.stem
-            variants_by_sample[sample_name] = calls
-            if fmt in {"tsv", "all"}:
-                export_variants_tsv(calls, out_dir / f"{sample_name}_variants.tsv", sample_name=sample_name)
-            if fmt in {"vcf", "all"}:
-                export_variants_vcf(calls, out_dir / f"{sample_name}_variants.vcf", sample_name=sample_name)
-            print(t("menu.variant.done", sample=sample_name, count=len(calls), out_dir=out_dir))
-        if fmt in {"xlsx", "all"} and variants_by_sample:
-            export_variants_excel(variants_by_sample, out_dir / "variants_report.xlsx")
+        with DnaSpinner(f"Variant calling (0/{len(sample_files)})...") as spinner:
+            for pos, src in enumerate(sample_files, 1):
+                spinner.update(f"[{pos}/{len(sample_files)}] {src.name}")
+                calls = call_variants_from_file(src, ref_cand)
+                sample_name = src.stem
+                variants_by_sample[sample_name] = calls
+                if fmt in {"tsv", "all"}:
+                    export_variants_tsv(calls, out_dir / f"{sample_name}_variants.tsv", sample_name=sample_name)
+                if fmt in {"vcf", "all"}:
+                    export_variants_vcf(calls, out_dir / f"{sample_name}_variants.vcf", sample_name=sample_name)
+                spinner.write_line(t("menu.variant.done", sample=sample_name, count=len(calls), out_dir=out_dir))
+            if fmt in {"xlsx", "all"} and variants_by_sample:
+                spinner.update("variants_report.xlsx...")
+                export_variants_excel(variants_by_sample, out_dir / "variants_report.xlsx")
     except Exception as exc:
         print(t("menu.variant.err", err=exc), file=sys.stderr)
 
@@ -1424,15 +1470,16 @@ def _menu_report(work_dir: Path, thresholds: QCThresholds) -> None:
     out_cand = Path(raw_out).expanduser()
     out_html = out_cand if out_cand.is_absolute() else (work_dir / out_cand)
     raw_traces = input(t("menu.report.max_traces_prompt")).strip()
-    max_traces = int(raw_traces) if raw_traces else 96
+    max_traces = _parse_int(raw_traces, 96)
 
     try:
-        out_path = generate_html_report(
-            work_dir,
-            out_html,
-            thresholds=thresholds,
-            max_traces=max_traces,
-        )
+        with DnaSpinner(f"{out_html.name}..."):
+            out_path = generate_html_report(
+                work_dir,
+                out_html,
+                thresholds=thresholds,
+                max_traces=max_traces,
+            )
         print(t("menu.report.done", path=out_path))
     except Exception as exc:
         print(t("menu.report.err", err=exc), file=sys.stderr)
@@ -1443,66 +1490,71 @@ def run_interactive(work_dir: Path) -> int:
     thresholds = QCThresholds()
     recall_params = RecallParams()
 
-    while True:
-        _print_header(work_dir, thresholds)
-        print(t("cli.menu.1"))
-        print(t("cli.menu.h"))
-        print(t("cli.menu.2"))
-        print(t("cli.menu.3"))
-        print(t("cli.menu.4"))
-        print(t("cli.menu.5"))
-        print(t("cli.menu.6"))
-        print(t("cli.menu.7"))
-        print(t("menu.main.opt8"))
-        print(t("menu.main.opt9"))
-        print(t("menu.main.opt10"))
-        print(t("cli.menu.help"))
-        print(t("cli.menu.exit"))
-        print(t("cli.menu.shortcuts"))
-        print("-" * 78)
+    try:
+        while True:
+            _print_header(work_dir, thresholds)
+            print(t("cli.menu.1"))
+            print(t("cli.menu.h"))
+            print(t("cli.menu.2"))
+            print(t("cli.menu.3"))
+            print(t("cli.menu.4"))
+            print(t("cli.menu.5"))
+            print(t("cli.menu.6"))
+            print(t("cli.menu.7"))
+            print(t("menu.main.opt8"))
+            print(t("menu.main.opt9"))
+            print(t("menu.main.opt10"))
+            print(t("cli.menu.help"))
+            print(t("cli.menu.exit"))
+            print(t("cli.menu.shortcuts"))
+            print("-" * 78)
 
-        choice = input(t("cli.menu.prompt")).strip()
-        lower = choice.lower()
-        if choice == "0":
-            print(t("cli.menu.bye"))
-            return 0
-        elif choice == "1":
-            _menu_qc(work_dir, thresholds)
-        elif lower == "h":
-            _quick_folder_qc(work_dir, thresholds)
-        elif choice == "2":
-            _menu_recall(work_dir, thresholds, recall_params)
-        elif choice == "3":
-            _menu_convert(work_dir)
-        elif choice == "4":
-            _menu_blast(work_dir, thresholds)
-        elif choice == "5":
-            work_dir = _menu_qc_settings(work_dir, thresholds)
-        elif choice == "6":
-            _menu_settings()
-        elif choice == "7":
-            work_dir = _menu_folder_explorer(work_dir)
-        elif choice == "8":
-            _menu_assemble(work_dir)
-        elif choice == "9":
-            _menu_variant(work_dir)
-        elif choice == "10":
-            _menu_report(work_dir, thresholds)
-        elif lower in ("ls", "dir"):
-            _print_directory_listing(work_dir, show_hidden=False)
-        elif choice == "..":
-            parent = work_dir.parent
-            if parent == work_dir:
-                print(t("nav.cd.at_root", path=work_dir))
+            choice = input(t("cli.menu.prompt")).strip()
+            lower = choice.lower()
+            if choice == "0":
+                print(t("cli.menu.bye"))
+                return 0
+            elif choice == "1":
+                _menu_qc(work_dir, thresholds)
+            elif lower == "h":
+                _quick_folder_qc(work_dir, thresholds)
+            elif choice == "2":
+                _menu_recall(work_dir, thresholds, recall_params)
+            elif choice == "3":
+                _menu_convert(work_dir)
+            elif choice == "4":
+                _menu_blast(work_dir, thresholds)
+            elif choice == "5":
+                work_dir = _menu_qc_settings(work_dir, thresholds)
+            elif choice == "6":
+                _menu_settings()
+            elif choice == "7":
+                work_dir = _menu_folder_explorer(work_dir)
+            elif choice == "8":
+                _menu_assemble(work_dir)
+            elif choice == "9":
+                _menu_variant(work_dir)
+            elif choice == "10":
+                _menu_report(work_dir, thresholds)
+            elif lower in ("ls", "dir"):
+                _print_directory_listing(work_dir, show_hidden=False)
+            elif choice == "..":
+                parent = work_dir.parent
+                if parent == work_dir:
+                    print(t("nav.cd.at_root", path=work_dir))
+                else:
+                    work_dir = parent
+                    print(t("nav.cd.changed", path=work_dir))
+            elif lower == "cd" or lower.startswith("cd "):
+                work_dir = _handle_cd_shortcut(work_dir, choice)
+            elif lower in ("?", "help", "yardim", "yardım"):
+                _print_interactive_help()
             else:
-                work_dir = parent
-                print(t("nav.cd.changed", path=work_dir))
-        elif lower == "cd" or lower.startswith("cd "):
-            work_dir = _handle_cd_shortcut(work_dir, choice)
-        elif lower in ("?", "help", "yardim", "yardım"):
-            _print_interactive_help()
-        else:
-            print(t("cli.menu.invalid"))
+                print(t("cli.menu.invalid"))
+    except (KeyboardInterrupt, EOFError):
+        print()
+        print(t("cli.menu.bye"))
+        return 0
 
 
 _SUBCOMMANDS = frozenset({"qc", "recall", "convert", "blast", "assemble", "variant", "report", "update"})
