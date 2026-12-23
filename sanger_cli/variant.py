@@ -407,3 +407,147 @@ def export_variants_excel(
 
     wb.save(dst)
     return dst
+
+
+_CODON_TABLE: Dict[str, str] = {
+    "TTT": "Phe", "TTC": "Phe", "TTA": "Leu", "TTG": "Leu",
+    "CTT": "Leu", "CTC": "Leu", "CTA": "Leu", "CTG": "Leu",
+    "ATT": "Ile", "ATC": "Ile", "ATA": "Ile", "ATG": "Met",
+    "GTT": "Val", "GTC": "Val", "GTA": "Val", "GTG": "Val",
+    "TCT": "Ser", "TCC": "Ser", "TCA": "Ser", "TCG": "Ser",
+    "CCT": "Pro", "CCC": "Pro", "CCA": "Pro", "CCG": "Pro",
+    "ACT": "Thr", "ACC": "Thr", "ACA": "Thr", "ACG": "Thr",
+    "GCT": "Ala", "GCC": "Ala", "GCA": "Ala", "GCG": "Ala",
+    "TAT": "Tyr", "TAC": "Tyr", "TAA": "Ter", "TAG": "Ter",
+    "CAT": "His", "CAC": "His", "CAA": "Gln", "CAG": "Gln",
+    "AAT": "Asn", "AAC": "Asn", "AAA": "Lys", "AAG": "Lys",
+    "GAT": "Asp", "GAC": "Asp", "GAA": "Glu", "GAG": "Glu",
+    "TGT": "Cys", "TGC": "Cys", "TGA": "Ter", "TGG": "Trp",
+    "CGT": "Arg", "CGC": "Arg", "CGA": "Arg", "CGG": "Arg",
+    "AGT": "Ser", "AGC": "Ser", "AGA": "Arg", "AGG": "Arg",
+    "GGT": "Gly", "GGC": "Gly", "GGA": "Gly", "GGG": "Gly",
+}
+
+_REVCOMP_MAP = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+
+
+@dataclass
+class AnnotatedVariant:
+    """VariantCall annotated with CDS codon/amino-acid consequence."""
+
+    variant: VariantCall
+    effect: str  # synonymous | missense | nonsense | frameshift | inframe_indel | noncoding
+    hgvs_c: str
+    hgvs_p: str
+
+
+def parse_cds_spec(spec: str) -> Tuple[int, int, str]:
+    """Parse 'START:END' or 'START:END:+|-' (1-based closed) into (start, end, strand)."""
+    parts = spec.strip().split(":")
+    if len(parts) not in (2, 3):
+        raise ValueError(f"Invalid --cds spec {spec!r}; expected START:END or START:END:+|-")
+    start = int(parts[0])
+    end = int(parts[1])
+    strand = parts[2] if len(parts) == 3 else "+"
+    if strand not in ("+", "-"):
+        raise ValueError(f"Invalid strand {strand!r}; expected '+' or '-'")
+    if start < 1 or end < start:
+        raise ValueError(f"Invalid CDS range {start}:{end}")
+    return start, end, strand
+
+
+def annotate_cds_variants(
+    variants: Sequence[VariantCall],
+    ref_seq: str,
+    cds_start: int,
+    cds_end: int,
+    strand: str = "+",
+) -> List[AnnotatedVariant]:
+    """Annotate variants with CDS codon/amino-acid effects (synonymous/missense/nonsense/frameshift)."""
+    ref = ref_seq.upper()
+    cds_region = ref[cds_start - 1 : cds_end]
+    if strand == "-":
+        cds_region = cds_region.translate(_REVCOMP_MAP)[::-1]
+
+    annotated: List[AnnotatedVariant] = []
+    for v in variants:
+        if v.pos < cds_start or v.pos > cds_end:
+            annotated.append(
+                AnnotatedVariant(variant=v, effect="noncoding", hgvs_c="", hgvs_p="")
+            )
+            continue
+
+        if strand == "+":
+            c_pos = v.pos - cds_start + 1
+            ref_b = v.ref_base.upper()
+            alt_b = v.alt_base.upper()
+        else:
+            c_pos = cds_end - v.pos + 1
+            ref_b = v.ref_base.upper().translate(_REVCOMP_MAP)[::-1]
+            alt_b = v.alt_base.upper().translate(_REVCOMP_MAP)[::-1]
+
+        delta = len(alt_b) - len(ref_b)
+        if v.var_type in ("INS", "DEL") and delta != 0:
+            aa_pos = ((c_pos - 1) // 3) + 1
+            if abs(delta) % 3 != 0:
+                annotated.append(
+                    AnnotatedVariant(
+                        variant=v,
+                        effect="frameshift",
+                        hgvs_c=f"c.{c_pos}{ref_b}>{alt_b}",
+                        hgvs_p=f"p.{aa_pos}fs",
+                    )
+                )
+            else:
+                annotated.append(
+                    AnnotatedVariant(
+                        variant=v,
+                        effect="inframe_indel",
+                        hgvs_c=f"c.{c_pos}{ref_b}>{alt_b}",
+                        hgvs_p=f"p.{aa_pos}indel",
+                    )
+                )
+            continue
+
+        # SNP codon lookup
+        idx0 = c_pos - 1
+        codon_idx = (idx0 // 3) * 3
+        frame = idx0 % 3
+        if codon_idx + 3 > len(cds_region) or len(alt_b) != 1:
+            annotated.append(
+                AnnotatedVariant(
+                    variant=v,
+                    effect="noncoding",
+                    hgvs_c=f"c.{c_pos}{ref_b}>{alt_b}",
+                    hgvs_p="",
+                )
+            )
+            continue
+
+        ref_codon = cds_region[codon_idx : codon_idx + 3]
+        alt_codon = ref_codon[:frame] + alt_b + ref_codon[frame + 1 :]
+        ref_aa = _CODON_TABLE.get(ref_codon, "Xaa")
+        alt_aa = _CODON_TABLE.get(alt_codon, "Xaa")
+        aa_pos = (codon_idx // 3) + 1
+
+        if ref_aa == alt_aa:
+            effect = "synonymous"
+            hgvs_p = f"p.{ref_aa}{aa_pos}="
+        elif alt_aa == "Ter":
+            effect = "nonsense"
+            hgvs_p = f"p.{ref_aa}{aa_pos}*"
+        else:
+            effect = "missense"
+            hgvs_p = f"p.{ref_aa}{aa_pos}{alt_aa}"
+
+        annotated.append(
+            AnnotatedVariant(
+                variant=v,
+                effect=effect,
+                hgvs_c=f"c.{c_pos}{ref_b}>{alt_b}",
+                hgvs_p=hgvs_p,
+            )
+        )
+
+    return annotated
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from dataclasses import dataclass
@@ -40,7 +41,12 @@ from .blast_providers import (
     save_db_path,
     save_email,
 )
+from .deconvolve import deconvolve_ab1
+from .doctor import collect_diagnostics, format_diagnostics, generate_completion_script
+from .export_pkg import export_multifasta_bundle
 from .i18n import init_lang, prompt_language_selection, t
+from .pipeline import PIPELINE_PRESETS, run_pipeline
+from .plate import apply_renames, export_resequence_list, load_samplesheet, plan_renames
 from .qc import (
     QC_SUPPORTED_EXTENSIONS,
     QCThresholds,
@@ -53,21 +59,37 @@ from .qc import (
     write_qc_reports,
 )
 from .recall import RecallParams, recall_ab1
+from .screen import DEFAULT_VECTOR_SEEDS, load_primers_fasta, screen_file, trim_custom_primers
 from .spinner import DnaSpinner
 from .assemble import assemble_pair, batch_assemble, pair_reads
 from .variant import (
     VariantCall,
+    annotate_cds_variants,
     call_variants_from_file,
     export_variants_excel,
     export_variants_tsv,
     export_variants_vcf,
+    parse_cds_spec,
 )
 from .report import generate_html_report
+from .ui import (
+    enable_windows_ansi,
+    get_ui_mode,
+    init_ui_mode,
+    load_sample_trace_data,
+    prompt_ui_mode_selection,
+    render_basic_sequence_preview,
+    render_complex_chromatogram,
+    render_main_screen,
+    render_qc_screen,
+    run_qc_inspector,
+    toggle_ui_mode,
+)
 from .updater import run_self_update
 
 
 def _configure_windows_console() -> None:
-    """Configure UTF-8 stdout/stderr on Windows to avoid UnicodeEncodeError."""
+    """Configure UTF-8 stdout/stderr and ANSI VT support on Windows."""
     if sys.platform != "win32" and os.name != "nt":
         return
     for stream in (sys.stdout, sys.stderr):
@@ -76,6 +98,7 @@ def _configure_windows_console() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, OSError, ValueError):
                 pass
+    enable_windows_ansi()
 
 
 def _parse_int(raw: str, default: int) -> int:
@@ -373,26 +396,24 @@ def _print_interactive_help() -> None:
     )
 
 
-def _print_qc_table(results: Sequence[SampleQC]) -> None:
+def _print_qc_table(
+    results: Sequence[SampleQC],
+    thresholds: Optional[QCThresholds] = None,
+    ui_mode: Optional[str] = None,
+    selected_idx: int = 0,
+) -> None:
     if not results:
-        print("\n[!] Analiz edilecek .ab1 veya .fastq/.fq dosyası bulunamadı.")
+        print("\n" + t("ui.qc.empty"))
         return
-
     print(
-        f"\n{'No':>3}  {'Dosya Adı':<34} {'Uzunluk':>7} {'MeanQV':>7} "
-        f"{'Q20%':>6} {'CRL20':>6} {'CleanPk%':>8} {'Durum':<10}"
-    )
-    print("-" * 88)
-    for idx, r in enumerate(results, 1):
-        name = r.filename if len(r.filename) <= 34 else r.filename[:31] + "..."
-        durum = "IYI" if r.passed else "KOTU"
-        if r.is_recalled:
-            durum += " [R]"
-        cpk_str = f"{r.clean_peak_pct:>8.1f}" if r.clean_peak_pct is not None else f"{'-':>8}"
-        print(
-            f"{idx:>3}  {name:<34} {r.length:>7} {r.mean_qv:>7.2f} "
-            f"{r.q20_pct:>6.1f} {r.crl20:>6} {cpk_str} {durum:<10}"
+        render_qc_screen(
+            results,
+            thresholds=thresholds,
+            selected_idx=selected_idx,
+            ui_mode=ui_mode,
+            interactive_hints=False,
         )
+    )
 
 
 def _list_qc_candidates(work_dir: Path) -> List[Path]:
@@ -407,31 +428,56 @@ def _run_and_present_qc(
     work_dir: Path,
     th: QCThresholds,
     default_txt_name: str = "kalite_analizi_ozeti.txt",
+    recall_params: Optional[RecallParams] = None,
 ) -> List[SampleQC]:
     if not file_paths:
-        print("\n[!] Analiz edilecek .ab1 veya .fastq/.fq dosyası bulunamadı.")
+        print("\n" + t("ui.qc.empty"))
         return []
 
     with DnaSpinner(f"QC ({len(file_paths)})..."):
         results, _ = analyze_files(file_paths, thresholds=th, out_dir=work_dir, write_txt=False)
-    _print_qc_table(results)
+    outcome = run_qc_inspector(results, th)
+    action = outcome.get("action", "prompt_reports")
 
-    passed_cnt = sum(1 for r in results if r.passed)
-    print(f"\nÖzet: Toplam {len(results)} | IYI: {passed_cnt} | KOTU: {len(results) - passed_cnt}")
+    if action == "recall":
+        params = recall_params or RecallParams()
+        targets = [r for r in results if not r.passed and r.path.suffix.lower() == ".ab1"]
+        if not targets:
+            sel = int(outcome.get("selected_idx", 0))
+            if 0 <= sel < len(results) and results[sel].path.suffix.lower() == ".ab1":
+                targets = [results[sel]]
+        if targets:
+            with DnaSpinner(f"Base recall (0/{len(targets)})...") as spinner:
+                for pos, sample in enumerate(targets, 1):
+                    spinner.update(f"[{pos}/{len(targets)}] {sample.filename}")
+                    try:
+                        res = recall_ab1(sample.path, params=params)
+                        spinner.write_line(
+                            t(
+                                "menu.recall.result_line",
+                                filename=sample.filename,
+                                orig_len=res.original_len,
+                                rec_len=res.recalled_len,
+                                rescued_len=res.rescued_len,
+                                spacing=res.estimated_spacing,
+                            )
+                        )
+                    except Exception as exc:
+                        spinner.write_line(t("menu.recall.err_line", filename=sample.filename, err=exc))
+        return results
 
-    report_text = format_qc_report(results, out_dir=work_dir, thresholds=th)
-
-    std_ans = input(
-        "\nStandart QC raporları (kalite_raporu_tum_ornekler.txt & kotu_kaliteli_ornekler.txt) "
-        "oluşturulsun mu? [E/h]: "
-    ).strip().lower()
-    if std_ans in ("", "e", "evet", "y", "yes"):
-        reports = write_qc_reports(results, work_dir, thresholds=th)
-        print("[+] Standart raporlar oluşturuldu:")
-        print(f"    - {reports[0]}")
-        print(f"    - {reports[1]}")
-
-    prompt_save_txt(report_text, work_dir, default_txt_name)
+    if action in ("save", "prompt_reports"):
+        report_text = format_qc_report(results, out_dir=work_dir, thresholds=th)
+        std_ans = input(
+            "\nStandart QC raporları (kalite_raporu_tum_ornekler.txt & kotu_kaliteli_ornekler.txt) "
+            "oluşturulsun mu? [E/h]: "
+        ).strip().lower()
+        if std_ans in ("", "e", "evet", "y", "yes"):
+            reports = write_qc_reports(results, work_dir, thresholds=th)
+            print("[+] Standart raporlar oluşturuldu:")
+            print(f"    - {reports[0]}")
+            print(f"    - {reports[1]}")
+        prompt_save_txt(report_text, work_dir, default_txt_name)
     return results
 
 
@@ -1268,6 +1314,7 @@ def _menu_settings() -> None:
         print(t("settings.menu.2"))
         print(t("settings.menu.3"))
         print(t("settings.menu.4"))
+        print(t("settings.menu.5"))
         print(t("settings.menu.back"))
         choice = input(t("cli.menu.prompt")).strip()
 
@@ -1340,6 +1387,9 @@ def _menu_settings() -> None:
                 print(t("settings.email.reset", email=saved))
             else:
                 print(t("settings.email.saved", email=saved))
+        elif choice == "5":
+            chosen = prompt_ui_mode_selection()
+            print(t("settings.ui.changed", mode=t(f"settings.ui.mode.{chosen}")))
         else:
             print(t("settings.menu.invalid"))
 
@@ -1485,29 +1535,110 @@ def _menu_report(work_dir: Path, thresholds: QCThresholds) -> None:
         print(t("menu.report.err", err=exc), file=sys.stderr)
 
 
+def _menu_trace(work_dir: Path) -> None:
+    """Interactive terminal chromatogram & quality viewer."""
+    candidates = _list_qc_candidates(work_dir)
+    if not candidates:
+        print(t("menu.trace.no_files"))
+        return
+    print(t("menu.trace.title"))
+    for i, p in enumerate(candidates, 1):
+        print(f"  {i:>2}. {p.name}")
+    raw = input(t("menu.trace.pick_prompt")).strip() or "1"
+    idx = _parse_1based_index(raw, len(candidates))
+    if idx is None:
+        print(t("menu.qc.invalid_file_num"))
+        return
+    target = candidates[idx]
+    sample_qc = evaluate_sample(target)
+    td = load_sample_trace_data(sample_qc)
+    if get_ui_mode() == "complex":
+        print("\n" + "\n".join(render_complex_chromatogram(td, width=72)))
+    else:
+        print("\n" + "\n".join(render_basic_sequence_preview(td, width=78)))
+
+
+def _menu_advanced(work_dir: Path, th: QCThresholds, recall_params: RecallParams) -> Path:
+    """Interactive submenu grouping advanced bioinformatics tools."""
+    while True:
+        print(t("ui.advanced.title"))
+        print(t("ui.advanced.5"))
+        print(t("ui.advanced.8"))
+        print(t("ui.advanced.9"))
+        print(t("ui.advanced.t"))
+        print(t("ui.advanced.p"))
+        print(t("ui.advanced.s"))
+        print(t("ui.advanced.e"))
+        print(t("ui.advanced.d"))
+        print(t("ui.advanced.back"))
+        raw = input(t("cli.menu.prompt")).strip().lower()
+        if raw == "0" or not raw:
+            return work_dir
+        elif raw == "5":
+            work_dir = _menu_qc_settings(work_dir, th)
+        elif raw == "8":
+            _menu_assemble(work_dir)
+        elif raw == "9":
+            _menu_variant(work_dir)
+        elif raw == "t":
+            _menu_trace(work_dir)
+        elif raw == "p":
+            preset = input("Preset (16s/its/coi/cloning) [16s]: ").strip().lower() or "16s"
+            if preset not in PIPELINE_PRESETS:
+                print(t("menu.invalid_choice"))
+                continue
+            with DnaSpinner(f"Pipeline ({preset})..."):
+                summary = run_pipeline(work_dir, preset=preset)
+            print(
+                f"[+] Pipeline ({summary.preset}): {summary.passed_samples}/{summary.total_samples} PASS "
+                f"| recalled={summary.recalled_count} | assembled={summary.assembled_pairs} -> {summary.out_dir}"
+            )
+        elif raw == "s":
+            files = _list_qc_candidates(work_dir)
+            if not files:
+                print(t("ui.qc.empty"))
+                continue
+            for f in files:
+                res = screen_file(f)
+                flag_txt = ", ".join(res.flags) if res.flags else "OK"
+                print(f"  {res.filename:<34} {flag_txt}")
+        elif raw == "e":
+            out_dir = work_dir / "export_bundle"
+            bundle = export_multifasta_bundle(work_dir, out_dir, thresholds=th)
+            print(
+                f"[+] Exported {bundle.count} oriented seq(s) (revcomp={bundle.revcomp_count}) -> {bundle.fasta_path}"
+            )
+        elif raw == "d":
+            print("\n" + format_diagnostics(collect_diagnostics()))
+        else:
+            print(t("menu.invalid_choice"))
+
+
 def run_interactive(work_dir: Path) -> int:
-    """Launch the interactive Turkish CLI menu."""
+    """Launch the interactive dual-mode CLI menu (Basic default / Complex)."""
     thresholds = QCThresholds()
     recall_params = RecallParams()
+    last_qc: List[SampleQC] = []
 
     try:
         while True:
-            _print_header(work_dir, thresholds)
-            print(t("cli.menu.1"))
-            print(t("cli.menu.h"))
-            print(t("cli.menu.2"))
-            print(t("cli.menu.3"))
-            print(t("cli.menu.4"))
-            print(t("cli.menu.5"))
-            print(t("cli.menu.6"))
-            print(t("cli.menu.7"))
-            print(t("menu.main.opt8"))
-            print(t("menu.main.opt9"))
-            print(t("menu.main.opt10"))
-            print(t("cli.menu.help"))
-            print(t("cli.menu.exit"))
-            print(t("cli.menu.shortcuts"))
-            print("-" * 78)
+            counts: Dict[str, int] = {}
+            if work_dir.is_dir():
+                try:
+                    subdirs, files = _list_directory_contents(work_dir, show_hidden=False)
+                    counts = _summarize_directory_counts(subdirs, files)
+                except OSError:
+                    counts = {}
+            print(
+                render_main_screen(
+                    work_dir,
+                    thresholds,
+                    counts=counts,
+                    last_qc=last_qc or None,
+                    backend_name=get_backend_name(),
+                    version=__version__,
+                )
+            )
 
             choice = input(t("cli.menu.prompt")).strip()
             lower = choice.lower()
@@ -1515,9 +1646,13 @@ def run_interactive(work_dir: Path) -> int:
                 print(t("cli.menu.bye"))
                 return 0
             elif choice == "1":
-                _menu_qc(work_dir, thresholds)
+                res = _menu_qc(work_dir, thresholds)
+                if res:
+                    last_qc = res
             elif lower == "h":
-                _quick_folder_qc(work_dir, thresholds)
+                res = _quick_folder_qc(work_dir, thresholds)
+                if res:
+                    last_qc = res
             elif choice == "2":
                 _menu_recall(work_dir, thresholds, recall_params)
             elif choice == "3":
@@ -1525,17 +1660,33 @@ def run_interactive(work_dir: Path) -> int:
             elif choice == "4":
                 _menu_blast(work_dir, thresholds)
             elif choice == "5":
-                work_dir = _menu_qc_settings(work_dir, thresholds)
+                new_dir = _menu_qc_settings(work_dir, thresholds)
+                if new_dir != work_dir:
+                    last_qc = []
+                work_dir = new_dir
             elif choice == "6":
                 _menu_settings()
             elif choice == "7":
-                work_dir = _menu_folder_explorer(work_dir)
+                new_dir = _menu_folder_explorer(work_dir)
+                if new_dir != work_dir:
+                    last_qc = []
+                work_dir = new_dir
             elif choice == "8":
                 _menu_assemble(work_dir)
             elif choice == "9":
                 _menu_variant(work_dir)
             elif choice == "10":
                 _menu_report(work_dir, thresholds)
+            elif lower == "v":
+                new_mode = toggle_ui_mode(persist=True)
+                print(t("settings.ui.changed", mode=t(f"settings.ui.mode.{new_mode}")))
+            elif lower == "g":
+                new_dir = _menu_advanced(work_dir, thresholds, recall_params)
+                if new_dir != work_dir:
+                    last_qc = []
+                work_dir = new_dir
+            elif lower == "t":
+                _menu_trace(work_dir)
             elif lower in ("ls", "dir"):
                 _print_directory_listing(work_dir, show_hidden=False)
             elif choice == "..":
@@ -1544,9 +1695,13 @@ def run_interactive(work_dir: Path) -> int:
                     print(t("nav.cd.at_root", path=work_dir))
                 else:
                     work_dir = parent
+                    last_qc = []
                     print(t("nav.cd.changed", path=work_dir))
             elif lower == "cd" or lower.startswith("cd "):
-                work_dir = _handle_cd_shortcut(work_dir, choice)
+                new_dir = _handle_cd_shortcut(work_dir, choice)
+                if new_dir != work_dir:
+                    last_qc = []
+                work_dir = new_dir
             elif lower in ("?", "help", "yardim", "yardım"):
                 _print_interactive_help()
             else:
@@ -1557,7 +1712,26 @@ def run_interactive(work_dir: Path) -> int:
         return 0
 
 
-_SUBCOMMANDS = frozenset({"qc", "recall", "convert", "blast", "assemble", "variant", "report", "update"})
+_SUBCOMMANDS = frozenset(
+    {
+        "qc",
+        "recall",
+        "convert",
+        "blast",
+        "assemble",
+        "variant",
+        "report",
+        "update",
+        "trace",
+        "pipeline",
+        "screen",
+        "deconvolve",
+        "plate",
+        "export",
+        "doctor",
+        "completion",
+    }
+)
 
 _MAIN_EPILOG = """\
 Alt Komutlar:
@@ -1613,6 +1787,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=t("cli.parser.dir_help"),
     )
     parser.add_argument("--lang", choices=["tr", "en"], default=None, help=t("cli.arg.lang_help"))
+    parser.add_argument("--ui", choices=["basic", "complex"], default=None, help=t("cli.arg.ui_help"))
     parser.add_argument(
         "--version",
         action="version",
@@ -1723,6 +1898,9 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         help=f"Minimum CRL20 uzunluğu bp (varsayılan: {default_th.min_crl20})",
     )
     p_qc.add_argument("--no-txt", action="store_true", help="Standart .txt QC raporlarını diske yazma")
+    p_qc.add_argument("--detail", action="store_true", help="Detaylı (kompleks) QC görünümü kullan")
+    p_qc.add_argument("--json", action="store_true", help="Sonuçları JSON olarak yazdır")
+    p_qc.add_argument("--strict", action="store_true", help="Başarısız (FAIL) örnek varsa çıkış kodu 2 döndür")
 
     # --- recall ---
     p_recall = subparsers.add_parser(
@@ -1810,6 +1988,12 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         "--trim-primers",
         action="store_true",
         help="5' ve 3' uçlardan yaygın Sanger barkod primerlerini otomatik kes",
+    )
+    p_conv.add_argument(
+        "--primers",
+        default=None,
+        metavar="FASTA",
+        help="Özel primer FASTA dosyası (5'/3' uçlardan kırpma için)",
     )
     p_conv.add_argument("--default-q", type=int, default=40, metavar="N", help="fasta2fastq varsayılan Phred skoru (varsayılan: 40)")
 
@@ -1921,6 +2105,12 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         default="all",
         help="Çıktı formatı (varsayılan: all)",
     )
+    p_var.add_argument(
+        "--cds",
+        default=None,
+        metavar="START:END[:+|-]",
+        help="Opsiyonel CDS aralığı (kodon/amino asit etkisi için, ör. 10:300:+)",
+    )
 
     # --- report ---
     p_rep = subparsers.add_parser(
@@ -1943,6 +2133,98 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     p_rep.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
     p_rep.add_argument("-o", "--out", default="sanger_report.html", metavar="OUT_HTML", help="Çıktı HTML dosyası (varsayılan: sanger_report.html)")
     p_rep.add_argument("--max-traces", type=int, default=96, metavar="N", help="Gömülecek maksimum kromatogram izi (varsayılan: 96)")
+
+    # --- trace ---
+    p_trace = subparsers.add_parser(
+        "trace",
+        help="Terminal içi kromatogram ve kalite önizleme",
+        description=".ab1 veya .fastq/.fq dosyasını terminalde kalite renkli dizi/kromatogram olarak görüntüler.",
+    )
+    p_trace.add_argument("file", metavar="FILE", help="Görüntülenecek .ab1 veya .fastq/.fq dosyası")
+    p_trace.add_argument("--start", type=int, default=None, metavar="N", help="1-tabanlı başlangıç baz konumu")
+    p_trace.add_argument("--width", type=int, default=24, metavar="N", help="Gösterilecek baz pencere genişliği (varsayılan: 24)")
+
+    # --- pipeline ---
+    p_pipe = subparsers.add_parser(
+        "pipeline",
+        help="Preset'li uçtan uca Sanger iş akışı (QC -> recall -> trim -> assemble -> report)",
+        description="Tek komutla uçtan uca Sanger iş akışı çalıştırır ve manifest.json üretir.",
+    )
+    p_pipe.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_pipe.add_argument("--preset", choices=list(PIPELINE_PRESETS.keys()), default="16s", help="Hazır iş akışı profili")
+    p_pipe.add_argument("-o", "--out-dir", default=None, metavar="OUT_DIR", help="Çıktı klasörü")
+    p_pipe.add_argument("--no-recall", action="store_true", help="Otomatik base recall adımını atla")
+    p_pipe.add_argument("--no-assemble", action="store_true", help="F+R birleştirme adımını atla")
+    p_pipe.add_argument("--with-blast", action="store_true", help="BLAST adımını dahil et")
+    p_pipe.add_argument("--no-report", action="store_true", help="HTML rapor adımını atla")
+    p_pipe.add_argument("--db-path", default=None, metavar="PATH", help="Lokal BLAST veritabanı yolu")
+    p_pipe.add_argument("--json", action="store_true", help="Özeti JSON olarak yazdır")
+
+    # --- screen ---
+    p_scr = subparsers.add_parser(
+        "screen",
+        help="Dye-blob, karışık şablon, vektör ve özel primer taraması",
+        description="Örneklerde dye-blob, karışık şablon (MIXED_TEMPLATE) ve vektör kalıntılarını tarar.",
+    )
+    p_scr.add_argument("files", nargs="*", metavar="FILE", help="Taranacak dosyalar (boş ise klasör)")
+    p_scr.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_scr.add_argument("--primers", default=None, metavar="FASTA", help="Özel primer FASTA dosyası")
+    p_scr.add_argument("--vectors", default=None, metavar="FASTA", help="Özel vektör FASTA dosyası")
+    p_scr.add_argument("--json", action="store_true", help="Sonuçları JSON olarak yazdır")
+
+    # --- deconvolve ---
+    p_dec = subparsers.add_parser(
+        "deconvolve",
+        help="Heterozigot InDel (çift pik) dekonvolüsyonu",
+        description=".ab1 ikincil piklerinden heterozigot çerçeve kayması ve iki aleli ayırır.",
+    )
+    p_dec.add_argument("file", metavar="FILE", help="Analiz edilecek .ab1 dosyası")
+    p_dec.add_argument("-r", "--ref", default=None, metavar="REF_FASTA", help="Opsiyonel referans FASTA dosyası")
+    p_dec.add_argument("--ratio", type=float, default=0.30, metavar="F", help="İkincil/birincil pik oranı eşiği")
+    p_dec.add_argument("--json", action="store_true", help="Sonucu JSON olarak yazdır")
+
+    # --- plate ---
+    p_plate = subparsers.add_parser(
+        "plate",
+        help="Plaka SampleSheet eşleştirme, yeniden adlandırma ve re-sequence listesi",
+        description="SampleSheet ile dosyaları yeniden adlandırır veya başarısız örnekler için re-sequence listesi üretir.",
+    )
+    p_plate.add_argument("action", choices=["rename", "reseq"], help="İşlem: rename veya reseq")
+    p_plate.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_plate.add_argument("--sheet", default=None, metavar="FILE", help="SampleSheet (.csv/.tsv/.xlsx)")
+    p_plate.add_argument("--apply", action="store_true", help="Yeniden adlandırmayı uygula (varsayılan: dry-run)")
+    p_plate.add_argument("-o", "--out", default="resequence_list.xlsx", metavar="FILE", help="Re-sequence çıktı dosyası")
+    p_plate.add_argument("--json", action="store_true", help="Sonuçları JSON olarak yazdır")
+
+    # --- export ---
+    p_exp = subparsers.add_parser(
+        "export",
+        help="Otomatik yönlü multi-FASTA, BankIt/BOLD şablonu ve opsiyonel MSA",
+        description="Dizileri aynı yöne çevirip tek multi-FASTA + metadata.tsv paketine aktarır.",
+    )
+    p_exp.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
+    p_exp.add_argument("-o", "--out-dir", default="export_bundle", metavar="OUT_DIR", help="Çıktı klasörü")
+    p_exp.add_argument("--all", action="store_true", help="FAIL örnekleri de dahil et")
+    p_exp.add_argument("-r", "--ref", default=None, metavar="REF_FASTA", help="Yön referans FASTA dosyası")
+    p_exp.add_argument("--template", choices=["bankit", "bold"], default=None, help="Yükleme şablonu")
+    p_exp.add_argument("--msa", action="store_true", help="Yerel mafft/muscle varsa hizalama yap")
+    p_exp.add_argument("--json", action="store_true", help="Sonucu JSON olarak yazdır")
+
+    # --- doctor ---
+    p_doc = subparsers.add_parser(
+        "doctor",
+        help="Sistem tanı ve bağımlılık kontrolü",
+        description="Rust çekirdeği, bağımlılıklar, dış araçlar ve önbellek sağlığını raporlar.",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Sonucu JSON olarak yazdır")
+
+    # --- completion ---
+    p_comp = subparsers.add_parser(
+        "completion",
+        help="Kabuk tab tamamlama betiği üret (bash/zsh/fish)",
+        description="bash, zsh veya fish için tab tamamlama betiği yazdırır.",
+    )
+    p_comp.add_argument("shell", choices=["bash", "zsh", "fish"], help="Hedef kabuk")
 
     # --- update ---
     p_upd = subparsers.add_parser(
@@ -1988,12 +2270,38 @@ def _cmd_qc(args: argparse.Namespace) -> int:
     else:
         results, reports = analyze_directory(work_dir, thresholds=th, write_reports=write_txt, include_fastq=True)
 
-    _print_qc_table(results)
-    if results:
-        passed_cnt = sum(1 for r in results if r.passed)
-        print(f"\nÖzet: Toplam {len(results)} | IYI: {passed_cnt} | KOTU: {len(results) - passed_cnt}")
-    if reports:
-        print(f"[+] Raporlar: {reports[0]} | {reports[1]}")
+    failed_cnt = sum(1 for r in results if not r.passed)
+    if getattr(args, "json", False):
+        payload = {
+            "total": len(results),
+            "passed": len(results) - failed_cnt,
+            "failed": failed_cnt,
+            "samples": [
+                {
+                    "filename": r.filename,
+                    "sample_id": r.sample_id,
+                    "length": r.length,
+                    "mean_qv": r.mean_qv,
+                    "median_qv": r.median_qv,
+                    "q20_pct": r.q20_pct,
+                    "q30_pct": r.q30_pct,
+                    "crl20": r.crl20,
+                    "clean_peak_pct": r.clean_peak_pct,
+                    "passed": r.passed,
+                    "fail_reasons": r.fail_reasons,
+                }
+                for r in results
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        mode = "complex" if getattr(args, "detail", False) else None
+        _print_qc_table(results, thresholds=th, ui_mode=mode)
+        if reports:
+            print(f"\n[+] Raporlar: {reports[0]} | {reports[1]}")
+
+    if getattr(args, "strict", False) and failed_cnt > 0:
+        return 2
     return 0
 
 
@@ -2043,6 +2351,18 @@ def _cmd_convert(args: argparse.Namespace) -> int:
 
     trim_method = getattr(args, "trim_method", "edge")
     do_trim_primers = bool(getattr(args, "trim_primers", False))
+    primers_file = getattr(args, "primers", None)
+    custom_primers = load_primers_fasta(primers_file) if primers_file else None
+
+    def _apply_custom_primers(fasta_path: Path) -> None:
+        if not custom_primers:
+            return
+        recs = parse_fasta(fasta_path.read_text(encoding="utf-8", errors="replace"))
+        if not recs:
+            return
+        rid, _desc, seq = recs[0]
+        trimmed_seq, _q, _hits = trim_custom_primers(seq, [40] * len(seq), custom_primers)
+        fasta_path.write_text(f">{rid}\n{trimmed_seq}\n", encoding="utf-8")
 
     if args.files:
         resolved = _resolve_input_files(args.files, work_dir)
@@ -2057,6 +2377,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                     trim_method=trim_method,
                     trim_primers=do_trim_primers,
                 )
+                _apply_custom_primers(out)
             elif args.action == "ab12fastq":
                 fq_method = trim_method if trim_method == "mott" else "none"
                 out = ab1_to_fastq(
@@ -2078,6 +2399,8 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             trim_method=trim_method,
             trim_primers=do_trim_primers,
         )
+        for out in outs:
+            _apply_custom_primers(out)
         dest_label = work_dir / "fasta"
     elif args.action == "ab12fastq":
         fq_method = trim_method if trim_method == "mott" else "none"
@@ -2214,6 +2537,18 @@ def _cmd_variant(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     fmt = args.format
 
+    cds_spec = getattr(args, "cds", None)
+    ref_seq_for_cds = ""
+    cds_parsed: Optional[Tuple[int, int, str]] = None
+    if cds_spec:
+        try:
+            cds_parsed = parse_cds_spec(cds_spec)
+            ref_recs = parse_fasta(ref_cand.read_text(encoding="utf-8", errors="replace"))
+            ref_seq_for_cds = ref_recs[0][2] if ref_recs else ""
+        except Exception as exc:
+            print(f"[!] Geçersiz --cds değeri: {exc}", file=sys.stderr)
+            return 1
+
     variants_by_sample: Dict[str, List[VariantCall]] = {}
     errors = 0
     for src in resolved:
@@ -2231,6 +2566,10 @@ def _cmd_variant(args: argparse.Namespace) -> int:
                     export_variants_vcf(calls, out_dir / f"{sample_name}_variants.vcf", sample_name=sample_name)
                 )
             print(f"[+] {sample_name}: {len(calls)} varyant -> {', '.join(str(p) for p in outputs) or out_dir}")
+            if cds_parsed and ref_seq_for_cds:
+                ann_list = annotate_cds_variants(calls, ref_seq_for_cds, *cds_parsed)
+                for av in ann_list:
+                    print(f"    CDS pos={av.variant.pos} {av.effect} {av.hgvs_c} {av.hgvs_p}")
         except Exception as exc:
             print(f"[!] {src.name} hata: {exc}", file=sys.stderr)
             errors += 1
@@ -2282,14 +2621,246 @@ def _cmd_update(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_trace(args: argparse.Namespace) -> int:
+    cand = Path(args.file).expanduser()
+    if not cand.is_file():
+        print(f"[!] Dosya bulunamadı: {args.file}", file=sys.stderr)
+        return 1
+    sample_qc = evaluate_sample(cand)
+    td = load_sample_trace_data(sample_qc)
+    start_idx = (args.start - 1) if args.start is not None and args.start > 0 else None
+    if get_ui_mode() == "complex":
+        print("\n".join(render_complex_chromatogram(td, start_idx=start_idx, window_bases=args.width, width=72)))
+    else:
+        print("\n".join(render_basic_sequence_preview(td, start_idx=start_idx, window_bases=args.width, width=78)))
+    return 0
+
+
+def _cmd_pipeline(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+    summary = run_pipeline(
+        work_dir,
+        preset=args.preset,
+        out_dir=args.out_dir,
+        do_recall=not args.no_recall,
+        do_assemble=not args.no_assemble,
+        do_blast=bool(args.with_blast),
+        do_report=not args.no_report,
+        blast_db_path=args.db_path,
+    )
+    if args.json:
+        print(json.dumps(summary.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"[+] Pipeline ({summary.preset}): {summary.passed_samples}/{summary.total_samples} PASS "
+            f"| recalled={summary.recalled_count} | trimmed={summary.trimmed_count} "
+            f"| assembled={summary.assembled_pairs} -> {summary.out_dir}"
+        )
+        if summary.manifest_path:
+            print(f"    manifest: {summary.manifest_path}")
+    return 0
+
+
+def _cmd_screen(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+    if args.files:
+        targets = _resolve_input_files(args.files, work_dir)
+        if targets is None:
+            return 1
+    else:
+        targets = _list_qc_candidates(work_dir)
+    primers = load_primers_fasta(args.primers) if args.primers else None
+    vectors = load_primers_fasta(args.vectors) if args.vectors else DEFAULT_VECTOR_SEEDS
+    results = [screen_file(p, primers=primers, vectors=vectors) for p in targets]
+    if args.json:
+        payload = [
+            {
+                "filename": r.filename,
+                "length": r.length,
+                "dye_blobs": r.dye_blobs,
+                "mixed_template": r.mixed_template,
+                "mixed_fraction": r.mixed_fraction,
+                "vector_hits": r.vector_hits,
+                "primer_hits": r.primer_hits,
+                "flags": r.flags,
+            }
+            for r in results
+        ]
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for r in results:
+            flag_str = ", ".join(r.flags) if r.flags else "OK"
+            print(f"  {r.filename:<34} {r.length:>6} bp  {flag_str}")
+    return 0
+
+
+def _cmd_deconvolve(args: argparse.Namespace) -> int:
+    cand = Path(args.file).expanduser()
+    if not cand.is_file():
+        print(f"[!] Dosya bulunamadı: {args.file}", file=sys.stderr)
+        return 1
+    ref_p = Path(args.ref).expanduser() if args.ref else None
+    if ref_p is not None and not ref_p.is_file():
+        print(f"[!] Referans FASTA bulunamadı: {args.ref}", file=sys.stderr)
+        return 1
+    res = deconvolve_ab1(cand, ref_fasta=ref_p, ratio_threshold=args.ratio)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "filename": res.filename,
+                    "has_frameshift": res.has_frameshift,
+                    "shift_pos": res.shift_pos,
+                    "mixed_peak_count": res.mixed_peak_count,
+                    "mixed_peak_fraction": res.mixed_peak_fraction,
+                    "estimated_indel_size": res.estimated_indel_size,
+                    "primary_seq": res.primary_seq,
+                    "secondary_seq": res.secondary_seq,
+                    "allele_1": res.allele_1,
+                    "allele_2": res.allele_2,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(
+            f"[+] {res.filename}: frameshift={res.has_frameshift} shift_pos={res.shift_pos} "
+            f"mixed={res.mixed_peak_count} ({res.mixed_peak_fraction * 100:.1f}%) "
+            f"est_indel={res.estimated_indel_size}"
+        )
+    return 0
+
+
+def _cmd_plate(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+    if args.action == "rename":
+        if not args.sheet:
+            print("[!] rename için --sheet <dosya> gerekli.", file=sys.stderr)
+            return 1
+        sheet_p = Path(args.sheet).expanduser()
+        if not sheet_p.is_file():
+            print(f"[!] SampleSheet bulunamadı: {args.sheet}", file=sys.stderr)
+            return 1
+        plans = plan_renames(work_dir, sheet_p)
+        applied = apply_renames(plans, dry_run=not args.apply)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": not args.apply,
+                        "applied": applied,
+                        "plans": [
+                            {
+                                "well": pl.well,
+                                "src": pl.src.name,
+                                "dst": pl.dst.name,
+                                "conflict": pl.conflict,
+                            }
+                            for pl in plans
+                        ],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            mode_lbl = "APPLIED" if args.apply else "DRY-RUN"
+            print(f"[{mode_lbl}] {len(plans)} match(es), applied={applied}")
+            for pl in plans:
+                c_tag = " [CONFLICT]" if pl.conflict else ""
+                print(f"  {pl.well}: {pl.src.name} -> {pl.dst.name}{c_tag}")
+        return 0
+
+    sheet_map = load_samplesheet(args.sheet) if args.sheet else None
+    results, _ = analyze_directory(work_dir, write_reports=False, include_fastq=True)
+    out_cand = Path(args.out).expanduser()
+    out_path = out_cand if out_cand.is_absolute() else (work_dir / out_cand)
+    written = export_resequence_list(results, out_path, samplesheet=sheet_map)
+    failed_cnt = sum(1 for r in results if not r.passed)
+    if args.json:
+        print(json.dumps({"failed_count": failed_cnt, "out_path": str(written)}, indent=2))
+    else:
+        print(f"[+] Re-sequence list ({failed_cnt} failed) -> {written}")
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    work_dir = Path(args.dir).expanduser().resolve()
+    if not work_dir.is_dir():
+        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        return 1
+    out_cand = Path(args.out_dir).expanduser()
+    out_dir = out_cand if out_cand.is_absolute() else (work_dir / out_cand)
+    bundle = export_multifasta_bundle(
+        work_dir,
+        out_dir,
+        only_passed=not args.all,
+        ref_fasta=args.ref,
+        template=args.template,
+        run_msa=bool(args.msa),
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "count": bundle.count,
+                    "revcomp_count": bundle.revcomp_count,
+                    "fasta_path": str(bundle.fasta_path),
+                    "metadata_path": str(bundle.metadata_path),
+                    "template_path": str(bundle.template_path) if bundle.template_path else None,
+                    "msa_path": str(bundle.msa_path) if bundle.msa_path else None,
+                    "msa_tool": bundle.msa_tool,
+                    "warning": bundle.warning,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(
+            f"[+] Exported {bundle.count} sequence(s) (revcomp={bundle.revcomp_count}) -> {bundle.fasta_path}"
+        )
+        if bundle.template_path:
+            print(f"    template: {bundle.template_path}")
+        if bundle.warning:
+            print(f"    [i] {bundle.warning}")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    info = collect_diagnostics()
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print(format_diagnostics(info))
+    return 0
+
+
+def _cmd_completion(args: argparse.Namespace) -> int:
+    print(generate_completion_script(args.shell), end="")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     _configure_windows_console()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--lang", choices=["tr", "en"], default=None)
+    pre_parser.add_argument("--ui", choices=["basic", "complex"], default=None)
     pre_args, remaining_argv = pre_parser.parse_known_args(raw_argv)
     init_lang(cli_lang=pre_args.lang)
+    init_ui_mode(cli_mode=pre_args.ui)
 
     if remaining_argv and remaining_argv[0] in _SUBCOMMANDS:
         cmd = remaining_argv[0]
@@ -2311,6 +2882,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_report(sub_args)
         if cmd == "update":
             return _cmd_update(sub_args)
+        if cmd == "trace":
+            return _cmd_trace(sub_args)
+        if cmd == "pipeline":
+            return _cmd_pipeline(sub_args)
+        if cmd == "screen":
+            return _cmd_screen(sub_args)
+        if cmd == "deconvolve":
+            return _cmd_deconvolve(sub_args)
+        if cmd == "plate":
+            return _cmd_plate(sub_args)
+        if cmd == "export":
+            return _cmd_export(sub_args)
+        if cmd == "doctor":
+            return _cmd_doctor(sub_args)
+        if cmd == "completion":
+            return _cmd_completion(sub_args)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
