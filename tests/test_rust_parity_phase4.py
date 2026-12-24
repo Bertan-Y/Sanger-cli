@@ -10,7 +10,9 @@ from pathlib import Path
 import openpyxl
 import pytest
 
-from sanger_cli import _backend, _core
+from sanger_cli import _backend
+
+_core = pytest.importorskip("sanger_cli._core", reason="Rust extension _core not installed")
 from sanger_cli.blast_excel import run_blast_batch
 from sanger_cli.blast_providers import (
     _match_fasta_python,

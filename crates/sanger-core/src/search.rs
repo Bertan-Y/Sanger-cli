@@ -589,7 +589,7 @@ impl LocalFastaIndex {
             return Vec::new();
         }
 
-        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         candidates.truncate(pool_size);
 
         let band_width = DEFAULT_BAND_WIDTH.max(qlen / 4);

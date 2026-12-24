@@ -219,11 +219,7 @@ pub fn call_variants(
                         format!("{ins_str}{anchor_base}"),
                     )
                 };
-                let avg_qual = if count > 0 {
-                    (qual_sum / count).min(255) as u8
-                } else {
-                    30
-                };
+                let avg_qual = qual_sum.checked_div(count).map_or(30, |v| v.min(255) as u8);
 
                 variants.push(VariantCall {
                     pos: anchor_ri + 1,

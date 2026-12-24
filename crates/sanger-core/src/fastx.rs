@@ -173,12 +173,10 @@ fn apply_trimming(
             s = res.0;
             q = res.1;
         }
-        "edge" => {
-            if min_q > 0 && !q.is_empty() {
-                let res = trim_by_quality(&s, &q, min_q);
-                s = res.0;
-                q = res.1;
-            }
+        "edge" if min_q > 0 && !q.is_empty() => {
+            let res = trim_by_quality(&s, &q, min_q);
+            s = res.0;
+            q = res.1;
         }
         _ => {}
     }
