@@ -38,6 +38,9 @@ dependencies = [
 bio = [
     "biopython>=1.80",
 ]
+mcp = [
+    "mcp>=1.0",
+]
 
 [project.scripts]
 sanger-cli = "sanger_cli.cli:main"
