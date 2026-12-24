@@ -58,6 +58,7 @@ from .doctor import collect_diagnostics, format_diagnostics, generate_completion
 from .export_pkg import export_multifasta_bundle
 from .i18n import init_lang, prompt_language_selection, t
 from .inspect_cmd import format_inspect_text, inspect_path
+from .mcp_server import build_config_snippet, is_mcp_available, list_tools as list_mcp_tools, run_stdio_server
 from .pipeline import PIPELINE_PRESETS, run_pipeline
 from .plate import apply_renames, export_resequence_list, load_samplesheet, plan_renames
 from .qc import (
@@ -1749,6 +1750,7 @@ _SUBCOMMANDS = frozenset(
         "completion",
         "describe",
         "inspect",
+        "mcp",
     }
 )
 
@@ -2293,6 +2295,20 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     p_insp.add_argument("path", metavar="PATH", help="İncelenecek klasör veya dosya yolu")
     p_insp.add_argument("--max-files", type=int, default=500, help="Taranacak azami dosya sayısı (varsayılan: 500)")
     p_insp.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
+
+    # --- mcp ---
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        help="Yerleşik MCP (Model Context Protocol) sunucusunu başlat veya araç listesini göster",
+        description="sanger-cli araçlarını MCP stdio sunucusu olarak dışa aktarır.",
+    )
+    p_mcp.add_argument("--list-tools", action="store_true", help="Kayıtlı MCP araçlarını listele")
+    p_mcp.add_argument(
+        "--config-snippet",
+        action="store_true",
+        help="Claude Desktop / Antigravity / Cursor için mcpServers JSON örneğini yazdır",
+    )
+    p_mcp.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
 
     # --- completion ---
     p_comp = subparsers.add_parser(
@@ -3828,6 +3844,49 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    want_list = bool(getattr(args, "list_tools", False))
+    want_config = bool(getattr(args, "config_snippet", False))
+    use_json = bool(getattr(args, "json", False))
+
+    if want_list or want_config:
+        data: Dict[str, Any] = {}
+        summary: Dict[str, Any] = {"mcp_available": is_mcp_available()}
+        if want_list:
+            tools = list_mcp_tools()
+            data["tools"] = tools
+            summary["tool_count"] = len(tools)
+        if want_config:
+            snippet = build_config_snippet()
+            data["config_snippet"] = snippet
+            if not want_list:
+                data.update(snippet)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "mcp",
+                    ok=True,
+                    exit_code=EXIT_OK,
+                    summary=summary,
+                    data=data,
+                )
+            )
+        else:
+            if want_list:
+                tools = data["tools"]
+                print(f"sanger-cli MCP tools ({len(tools)}):")
+                print("─" * 52)
+                for tool in tools:
+                    print(f"  {tool['name']:<22} : {tool['description']}")
+            if want_config:
+                if want_list:
+                    print("")
+                print(json.dumps(data["config_snippet"], indent=2, ensure_ascii=False))
+        return EXIT_OK
+
+    return run_stdio_server()
+
+
 def _cmd_completion(args: argparse.Namespace) -> int:
     print(generate_completion_script(args.shell), end="")
     return 0
@@ -3886,6 +3945,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_describe(sub_args)
         if cmd == "inspect":
             return _cmd_inspect(sub_args)
+        if cmd == "mcp":
+            return _cmd_mcp(sub_args)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
