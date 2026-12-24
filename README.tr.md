@@ -371,6 +371,53 @@ Kalıcı kullanıcı ayarları (dil seçimi, özel BLAST veritabanları, kayıtl
 
 ---
 
+## AI / LLM & MCP ile Kullanım
+
+`sanger-cli`, yapılandırılmış **Envelope v1 JSON** çıktısı, kendi kendini tanıtma (`describe`), `--dry-run` önizleme ve hazır ajan şablonları (`llms.txt`, `AGENTS.md`, `SKILL.md`, Cursor kuralları) ile yapay zekâ ajanları ve MCP istemcileri tarafından güvenli ve etkileşimsiz biçimde kullanılmak üzere tasarlanmıştır.
+
+### Temel Ajan Komutları
+
+```bash
+# 1. Salt-okunur klasör/dosya keşfi (F+R çiftleri, hızlı QC özeti, önerilen adımlar)
+sanger-cli inspect ./ornekler --json --no-input
+
+# 2. Alt komutları, bayrakları, preset'leri ve sağlayıcıları JSON şeması olarak keşfet
+sanger-cli describe --json --no-input
+sanger-cli describe blast --json --no-input
+
+# 3. Uzun ağ çağrılarını veya dosya yazan adımları çalıştırmadan önce önizle
+sanger-cli blast -d ./ornekler --db its_refseq_fungi --dry-run --json --no-input
+sanger-cli convert ab12fasta -d ./ornekler --dry-run --json --no-input
+
+# 4. Etkileşimsiz modda Envelope v1 JSON çıktısıyla çalıştır
+sanger-cli qc -d ./ornekler --json --no-input
+```
+
+### MCP Sunucusu
+
+İsteğe bağlı MCP bağımlılığını kurup istemci yapılandırma örneğini alın:
+
+```bash
+pip install "sanger-cli[mcp]"
+sanger-cli mcp --list-tools --json
+sanger-cli mcp --config-snippet --json
+```
+
+### Ajan Onboarding (`init-agent`)
+
+Kullandığınız AI aracı için hazır yönerge dosyalarını ve anti-hallucination kurallarını üretin (`--force` verilmedikçe mevcut dosyalar korunur):
+
+```bash
+sanger-cli init-agent --target cursor --out-dir . --json
+sanger-cli init-agent --target claude --out-dir . --json
+sanger-cli init-agent --target antigravity --out-dir . --json
+sanger-cli init-agent --target generic --out-dir . --json
+```
+
+Kısa LLM karar ağacı ve anti-hallucination kuralları için depo kökündeki [llms.txt](llms.txt) dosyasına göz atabilirsiniz.
+
+---
+
 ## Test ve Geliştirme
 
 Paketi geliştirme modunda kurup test paketini `pytest` ile çalıştırabilirsiniz:

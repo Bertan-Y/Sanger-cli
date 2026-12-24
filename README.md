@@ -371,6 +371,53 @@ Persistent user settings (language, custom BLAST databases, saved local DB paths
 
 ---
 
+## AI / LLM & MCP Integration
+
+`sanger-cli` is designed for safe, non-interactive use by AI agents and MCP clients via structured **Envelope v1 JSON** output, self-discovery, dry-run planning, and ready-made onboarding templates (`llms.txt`, `AGENTS.md`, `SKILL.md`, Cursor rules).
+
+### Core Agent Commands
+
+```bash
+# 1. Read-only folder/file discovery (F+R pairing, quick QC summary, next steps)
+sanger-cli inspect ./samples --json --no-input
+
+# 2. Introspect subcommands, flags, presets, and providers as JSON schemas
+sanger-cli describe --json --no-input
+sanger-cli describe blast --json --no-input
+
+# 3. Preview long network calls or file-writing steps before executing
+sanger-cli blast -d ./samples --db its_refseq_fungi --dry-run --json --no-input
+sanger-cli convert ab12fasta -d ./samples --dry-run --json --no-input
+
+# 4. Run non-interactively with Envelope v1 JSON output
+sanger-cli qc -d ./samples --json --no-input
+```
+
+### MCP Server
+
+Install the optional MCP dependency and inspect the client configuration snippet:
+
+```bash
+pip install "sanger-cli[mcp]"
+sanger-cli mcp --list-tools --json
+sanger-cli mcp --config-snippet --json
+```
+
+### Agent Onboarding (`init-agent`)
+
+Generate ready-to-use instruction files and anti-hallucination rules for your preferred AI environment (existing files are preserved unless `--force` is passed):
+
+```bash
+sanger-cli init-agent --target cursor --out-dir . --json
+sanger-cli init-agent --target claude --out-dir . --json
+sanger-cli init-agent --target antigravity --out-dir . --json
+sanger-cli init-agent --target generic --out-dir . --json
+```
+
+See [llms.txt](llms.txt) in the repository root for the compact LLM decision tree and anti-hallucination rules.
+
+---
+
 ## Testing & Development
 
 Install in editable mode and run the test suite with `pytest`:

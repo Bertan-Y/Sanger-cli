@@ -57,6 +57,7 @@ from .describe import describe_cli, describe_presets, describe_providers, format
 from .doctor import collect_diagnostics, format_diagnostics, generate_completion_script
 from .export_pkg import export_multifasta_bundle
 from .i18n import init_lang, prompt_language_selection, t
+from .init_agent import VALID_TARGETS as INIT_AGENT_TARGETS, format_init_agent_text, init_agent_files
 from .inspect_cmd import format_inspect_text, inspect_path
 from .mcp_server import build_config_snippet, is_mcp_available, list_tools as list_mcp_tools, run_stdio_server
 from .pipeline import PIPELINE_PRESETS, run_pipeline
@@ -1751,6 +1752,7 @@ _SUBCOMMANDS = frozenset(
         "describe",
         "inspect",
         "mcp",
+        "init-agent",
     }
 )
 
@@ -2309,6 +2311,31 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         help="Claude Desktop / Antigravity / Cursor için mcpServers JSON örneğini yazdır",
     )
     p_mcp.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
+
+    # --- init-agent ---
+    p_init = subparsers.add_parser(
+        "init-agent",
+        help="AI/LLM ajan onboarding dosyalarını (AGENTS.md, SKILL.md, llms.txt, Cursor rule) üret",
+        description="Belirtilen hedef araç için ajan kılavuz ve güvenlik şablonlarını oluşturur.",
+    )
+    p_init.add_argument(
+        "--target",
+        choices=list(INIT_AGENT_TARGETS),
+        default="generic",
+        help="Hedef ajan formatı (varsayılan: generic)",
+    )
+    p_init.add_argument(
+        "--out-dir",
+        default=".",
+        metavar="PATH",
+        help="Dosyaların yazılacağı hedef klasör (varsayılan: .)",
+    )
+    p_init.add_argument(
+        "--force",
+        action="store_true",
+        help="Var olan dosyaların üzerine yaz",
+    )
+    p_init.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
 
     # --- completion ---
     p_comp = subparsers.add_parser(
@@ -3887,6 +3914,57 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return run_stdio_server()
 
 
+def _cmd_init_agent(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    try:
+        res = init_agent_files(
+            target=args.target,
+            out_dir=args.out_dir,
+            force=bool(getattr(args, "force", False)),
+        )
+    except (ValueError, FileNotFoundError, OSError) as exc:
+        msg = str(exc)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "init-agent",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INIT_AGENT_ERROR", msg)],
+                )
+            )
+        else:
+            print(f"[!] {msg}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if use_json:
+        emit_json(
+            make_envelope(
+                "init-agent",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary={
+                    "target": res["target"],
+                    "out_dir": res["out_dir"],
+                    "force": res["force"],
+                    "written_count": len(res["written"]),
+                    "skipped_count": len(res["skipped_existing"]),
+                },
+                data={
+                    "target": res["target"],
+                    "out_dir": res["out_dir"],
+                    "force": res["force"],
+                    "written": res["written"],
+                    "skipped_existing": res["skipped_existing"],
+                },
+                artifacts=res["artifacts"],
+            )
+        )
+    else:
+        print(format_init_agent_text(res))
+    return EXIT_OK
+
+
 def _cmd_completion(args: argparse.Namespace) -> int:
     print(generate_completion_script(args.shell), end="")
     return 0
@@ -3947,6 +4025,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_inspect(sub_args)
         if cmd == "mcp":
             return _cmd_mcp(sub_args)
+        if cmd == "init-agent":
+            return _cmd_init_agent(sub_args)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
