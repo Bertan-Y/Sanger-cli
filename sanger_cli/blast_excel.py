@@ -340,14 +340,16 @@ def blast_sequence(
 
 
 def sanitize_sheet_name(name: str, existing: set[str]) -> str:
-    """Create a valid, unique Excel sheet name (<= 31 chars, no \\ / ? * [ ] :)."""
-    base = _INVALID_SHEET_CHARS.sub("_", name).strip() or "Ornek"
-    base = base[:31]
+    """Create a valid, unique Excel sheet name (<= 31 chars, no \\ / ? * [ ] :, no edge quotes)."""
+    base = _INVALID_SHEET_CHARS.sub("_", name).strip().strip("'").strip()
+    base = base[:31].strip().strip("'").strip() or "Ornek"
+    existing_lower = {e.lower() for e in existing}
     candidate = base
     suffix_idx = 2
-    while candidate in existing:
+    while candidate.lower() in existing_lower:
         suffix = f"_{suffix_idx}"
-        candidate = f"{base[: 31 - len(suffix)]}{suffix}"
+        prefix = base[: 31 - len(suffix)].rstrip("'")
+        candidate = f"{prefix or 'Ornek'}{suffix}"[:31]
         suffix_idx += 1
     existing.add(candidate)
     return candidate
@@ -535,7 +537,7 @@ def export_blast_excel(
                     ]
                 )
         else:
-            ws_sample.append([1, "-", res.error or "Eşleşme bulunamadı", "-", 0, 0, "-", 0, 0, "-"])
+            ws_sample.append([1, "-", res.error or t("blast.no_match"), "-", 0, 0, "-", 0, 0, "-"])
 
         _style_worksheet(ws_sample, header_row=3)
 
@@ -580,7 +582,7 @@ def _build_sample_result(
     crl20 = qc.crl20 if qc is not None else None
     clean_peak_pct = qc.clean_peak_pct if qc is not None else None
     if qc is not None:
-        qc_status = "IYI" if qc.passed else "KOTU"
+        qc_status = t("qc.status.pass") if qc.passed else t("qc.status.fail")
         if qc.is_recalled:
             qc_status += " [R]"
     else:
@@ -611,6 +613,7 @@ def run_blast_batch(
     db_path: Optional[str] = None,
     api_key: Optional[str] = None,
     workers: Optional[int] = None,
+    email: Optional[str] = None,
 ) -> Tuple[List[SampleBlastResult], Path]:
     """Run BLAST/identification for (sample_name, sequence) pairs concurrently and export to Excel."""
     from . import _backend
@@ -705,24 +708,16 @@ def run_blast_batch(
                             progress_cb(completed, total, name)
                     return idx, res
             try:
-                if prov == "ncbi":
-                    hits = blast_sequence(
-                        seq,
-                        database=resolved_db,
-                        entrez_query=entrez_query,
-                        hitlist_size=hitlist_size,
-                        api_key=api_key,
-                    )
-                else:
-                    hits = query_provider(
-                        seq,
-                        provider=prov,
-                        database=resolved_db,
-                        entrez_query=entrez_query,
-                        hitlist_size=hitlist_size,
-                        db_path=resolved_db_path,
-                        api_key=api_key,
-                    )
+                hits = query_provider(
+                    seq,
+                    provider=prov,
+                    database=resolved_db,
+                    entrez_query=entrez_query,
+                    hitlist_size=hitlist_size,
+                    db_path=resolved_db_path,
+                    api_key=api_key,
+                    email=email,
+                )
                 res = _build_sample_result(name, seq, hits, None, qc)
             except EbiRateLimitError as exc:
                 msg = str(exc)

@@ -38,8 +38,8 @@
 ### Linux / macOS (Editable / Standard `pip`)
 
 ```bash
-git clone https://github.com/bertanyurteri/sanger-cli.git
-cd sanger-cli
+git clone https://github.com/Bertan-Y/Sanger-cli.git
+cd Sanger-cli
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
@@ -73,6 +73,8 @@ source ~/.zshrc
 2. Double-click **`install_windows.bat`** in the repository root, or run the PowerShell installer directly:
 
 ```powershell
+git clone https://github.com/Bertan-Y/Sanger-cli.git
+cd Sanger-cli
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install_windows.ps1
 ```
 
@@ -81,13 +83,15 @@ The installer creates an isolated virtual environment at `%LOCALAPPDATA%\sanger-
 #### Windows (`pip install -e .` in a Virtual Environment)
 
 ```powershell
-git clone https://github.com/bertanyurteri/sanger-cli.git
-cd sanger-cli
+git clone https://github.com/Bertan-Y/Sanger-cli.git
+cd Sanger-cli
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -e .
 ```
+
+> **Note:** If PowerShell blocks `Activate.ps1` due to ExecutionPolicy, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` first (or use `.venv\Scripts\activate.bat` in Command Prompt / CMD). After installation, verify with `sanger-cli --version`.
 
 ### Updating / Upgrading
 

@@ -38,8 +38,8 @@
 ### Linux / macOS (`pip` ile)
 
 ```bash
-git clone https://github.com/bertanyurteri/sanger-cli.git
-cd sanger-cli
+git clone https://github.com/Bertan-Y/Sanger-cli.git
+cd Sanger-cli
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
@@ -73,6 +73,8 @@ source ~/.zshrc
 2. Depo kök dizinindeki **`install_windows.bat`** dosyasına çift tıklayın veya PowerShell üzerinden doğrudan çalıştırın:
 
 ```powershell
+git clone https://github.com/Bertan-Y/Sanger-cli.git
+cd Sanger-cli
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install_windows.ps1
 ```
 
@@ -81,13 +83,15 @@ Kurucu, `%LOCALAPPDATA%\sanger-cli-venv` altında izole bir sanal ortam oluştur
 #### Windows (Sanal Ortamda `pip install -e .`)
 
 ```powershell
-git clone https://github.com/bertanyurteri/sanger-cli.git
-cd sanger-cli
+git clone https://github.com/Bertan-Y/Sanger-cli.git
+cd Sanger-cli
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -e .
 ```
+
+> **Not:** PowerShell, ExecutionPolicy nedeniyle `Activate.ps1` betiğini engellerse önce `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` komutunu çalıştırabilirsiniz (veya Komut İstemi / CMD içinde `.venv\Scripts\activate.bat` kullanabilirsiniz). Kurulumdan sonra `sanger-cli --version` komutuyla doğrulayın.
 
 ### Güncelleme / Yükseltme
 

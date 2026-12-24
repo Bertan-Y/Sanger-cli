@@ -1516,6 +1516,182 @@ def test_query_rnacentral_errors_and_timeout(monkeypatch: pytest.MonkeyPatch) ->
         query_rnacentral("ACGT" * 25, poll_interval=0, max_wait_seconds=2)
 
 
+_SAMPLE_EBI_APPLICATION_XML = """<?xml version="1.0" encoding="ISO-8859-1"?>
+<EBIApplicationResult xmlns="http://www.ebi.ac.uk/schema">
+  <SequenceSimilaritySearchResult>
+    <hits total="2">
+      <hit number="1" database="EM_PRO" id="PP542497" ac="PP542497.1" length="1288" description="Klebsiella oxytoca strain CDBLC2B3 16S ribosomal RNA gene, partial sequence.">
+        <alignments total="1">
+          <alignment number="1">
+            <score>2089</score>
+            <bits>1884.9</bits>
+            <expectation>0.0</expectation>
+            <identity>96.0</identity>
+            <positives>96.0</positives>
+            <gaps>0</gaps>
+            <strand>plus/plus</strand>
+            <querySeq start="18" end="1176">{qseq}</querySeq>
+            <matchSeq start="1" end="1159">{qseq}</matchSeq>
+          </alignment>
+        </alignments>
+      </hit>
+      <hit number="2" database="EM_PRO" id="NR_024670" ac="NR_024670.1" length="1400" description="Escherichia coli strain NBRC 102203 16S ribosomal RNA">
+        <alignments total="1">
+          <alignment number="1">
+            <score>1800</score>
+            <bits>1500.2</bits>
+            <expectation>1e-120</expectation>
+            <identity>92.5</identity>
+            <positives>92.5</positives>
+            <gaps>2</gaps>
+            <strand>plus/plus</strand>
+            <querySeq start="1" end="1000">{qseq2}</querySeq>
+            <matchSeq start="1" end="1000">{qseq2}</matchSeq>
+          </alignment>
+        </alignments>
+      </hit>
+    </hits>
+  </SequenceSimilaritySearchResult>
+</EBIApplicationResult>
+""".format(qseq="A" * 1159, qseq2="C" * 1000)
+
+
+def test_parse_ebi_xml_application_result_and_query_ebi_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_providers import _parse_ebi_xml
+
+    hits = _parse_ebi_xml(_SAMPLE_EBI_APPLICATION_XML, query_len=1200, max_hits=10)
+    assert len(hits) == 2
+
+    top = hits[0]
+    assert top.rank == 1
+    assert top.accession == "PP542497.1"
+    assert top.species == "Klebsiella oxytoca"
+    assert top.strain == "CDBLC2B3"
+    assert top.identity_pct == 96.0
+    assert top.bit_score == 1884.9
+    assert top.evalue == "0.0"
+    assert top.gaps == 0
+    assert top.align_len == 1159
+    assert top.query_cover_pct == pytest.approx(round((1159 / 1200) * 100.0, 2))
+    assert top.mismatches == int(round(1159 * 0.04))
+
+    # Respects max_hits limit
+    limited = _parse_ebi_xml(_SAMPLE_EBI_APPLICATION_XML, query_len=1200, max_hits=1)
+    assert len(limited) == 1
+    assert limited[0].accession == "PP542497.1"
+
+    # query_ebi dispatches <EBIApplicationResult> to _parse_ebi_xml
+    monkeypatch.setattr("sanger_cli.blast_providers.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.post",
+        lambda *_a, **_kw: _FakeResponse(text="ncbiblast-R20261216-XML"),
+    )
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.get",
+        lambda url, **_kw: _FakeResponse(
+            text="FINISHED" if "/status/" in url else _SAMPLE_EBI_APPLICATION_XML
+        ),
+    )
+    q_hits = query_ebi("ACGT" * 300, poll_interval=0, submit_delay=0, hitlist_size=5)
+    assert len(q_hits) == 2
+    assert q_hits[0].accession == "PP542497.1"
+    assert q_hits[0].species == "Klebsiella oxytoca"
+    assert q_hits[0].strain == "CDBLC2B3"
+    assert q_hits[0].identity_pct == 96.0
+    assert q_hits[0].bit_score == 1884.9
+    assert q_hits[0].evalue == "0.0"
+    assert q_hits[0].query_cover_pct == pytest.approx(round((1159 / 1200) * 100.0, 2))
+
+
+def test_extract_ebi_error_clean_html_message() -> None:
+    from sanger_cli.blast_providers import _extract_ebi_error
+
+    html_500 = (
+        "<!DOCTYPE html><html><head><title>500 Internal Server Error</title>"
+        "<script>window.__DATA__ = {secret: 1};</script></head>"
+        "<body><h1>Service Error</h1></body></html>"
+    )
+    msg_from_str = _extract_ebi_error(html_500)
+    assert "temporary server error" in msg_from_str.lower()
+    assert "<!doctype" not in msg_from_str.lower()
+    assert "<script" not in msg_from_str.lower()
+
+    msg_from_resp = _extract_ebi_error(_FakeResponse(text="<html><body>502 Bad Gateway</body></html>", status_code=502))
+    assert "temporary server error" in msg_from_resp.lower()
+    assert "<html" not in msg_from_resp.lower()
+
+
+def test_query_ebi_recovers_from_transient_500_on_run_status_and_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sanger_cli.blast_providers as bp
+
+    html_500 = "<!DOCTYPE html><html><head><script>alert(1)</script></head><body>500</body></html>"
+    sleeps: List[float] = []
+    monkeypatch.setattr(bp.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(bp, "_EBI_LAST_SUBMIT_TS", 0.0)
+
+    # 2 transient 500s on /run, then 200
+    post_responses = iter(
+        [
+            _FakeResponse(text=html_500, status_code=500),
+            _FakeResponse(text=html_500, status_code=503),
+            _FakeResponse(text="ncbiblast-R20261216-500OK", status_code=200),
+        ]
+    )
+    # 1 transient 502 on /status, then FINISHED; 2 transient 500/504 on /result/xml, then XML
+    status_responses = iter(
+        [
+            _FakeResponse(text=html_500, status_code=502),
+            _FakeResponse(text="FINISHED", status_code=200),
+        ]
+    )
+    result_responses = iter(
+        [
+            _FakeResponse(text=html_500, status_code=500),
+            _FakeResponse(text=html_500, status_code=504),
+            _FakeResponse(text=_SAMPLE_EBI_APPLICATION_XML, status_code=200),
+        ]
+    )
+
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.post",
+        lambda *_a, **_kw: next(post_responses),
+    )
+
+    def _fake_get(url: str, **_kw: Any) -> _FakeResponse:
+        if "/status/" in url:
+            return next(status_responses)
+        if "/result/" in url:
+            return next(result_responses)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("sanger_cli.blast_providers.requests.get", _fake_get)
+
+    hits = query_ebi("ACGT" * 300, poll_interval=0, submit_delay=0)
+    assert len(hits) == 2
+    assert hits[0].accession == "PP542497.1"
+    # Backoffs: /run (3.0, 6.0) + /status (3.0) + /result (3.0, 6.0)
+    assert sleeps == [3.0, 6.0, 3.0, 3.0, 6.0]
+
+    # Exhausting all 3 transient retries raises clean RuntimeError without raw HTML
+    sleeps.clear()
+    monkeypatch.setattr(
+        "sanger_cli.blast_providers.requests.post",
+        lambda *_a, **_kw: _FakeResponse(text=html_500, status_code=500),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        query_ebi("ACGT" * 25, poll_interval=0, submit_delay=0)
+    err_msg = str(exc_info.value)
+    assert "EMBL-EBI BLAST HTTP 500" in err_msg
+    assert "temporary server error" in err_msg.lower()
+    assert "<script" not in err_msg.lower()
+    assert sleeps == [3.0, 6.0, 12.0]
+
+
+
 
 
 

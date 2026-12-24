@@ -1048,6 +1048,8 @@ _EBI_DB_ALIASES: Dict[str, str] = {
     "em_rel_std": "em_all",
 }
 _EBI_LIMIT_VALUES: Tuple[int, ...] = (0, 5, 10, 20, 50, 100, 150, 200, 250, 500, 750, 1000)
+_EBI_TRANSIENT_STATUS_CODES = frozenset({500, 502, 503, 504})
+_EBI_TRANSIENT_BACKOFFS: Tuple[float, ...] = (3.0, 6.0, 12.0)
 
 
 def _snap_ebi_limit(n: int) -> str:
@@ -1060,9 +1062,10 @@ def _snap_ebi_limit(n: int) -> str:
     return "1000"
 
 
-def _extract_ebi_error(text: str) -> str:
-    """Extract <description> text from an EMBL-EBI XML error response."""
-    raw = (text or "").strip()
+def _extract_ebi_error(text_or_resp: Any) -> str:
+    """Extract <description> text from an EMBL-EBI XML error response or return clean HTML error."""
+    raw_val = text_or_resp if isinstance(text_or_resp, str) else getattr(text_or_resp, "text", "")
+    raw = (raw_val or "").strip()
     if not raw:
         return "Unknown error"
     try:
@@ -1076,7 +1079,91 @@ def _extract_ebi_error(text: str) -> str:
     match = re.search(r"<description[^>]*>(.*?)</description>", raw, re.DOTALL | re.IGNORECASE)
     if match and match.group(1).strip():
         return match.group(1).strip()
+    lower_raw = raw.lower()
+    if lower_raw.startswith("<!doctype html") or lower_raw.startswith("<html"):
+        return "EMBL-EBI sunucusu geçici hata verdi / temporary server error (HTML response)"
     return raw[:300]
+
+
+def _parse_ebi_xml(xml_text: str, query_len: int, max_hits: int = 10) -> List[BlastHit]:
+    """Parse EMBL-EBI <EBIApplicationResult> XML into a list of BlastHit objects."""
+    if not xml_text or not xml_text.strip() or max_hits <= 0:
+        return []
+    root = ET.fromstring(xml_text)
+    hit_elements = [el for el in root.iter() if el.tag.split("}", 1)[-1] == "hit"]
+
+    hits: List[BlastHit] = []
+    for hit_el in hit_elements:
+        if len(hits) >= max_hits:
+            break
+        alignment_el = next(
+            (el for el in hit_el.iter() if el.tag.split("}", 1)[-1] == "alignment"),
+            None,
+        )
+        if alignment_el is None:
+            continue
+
+        accession = (hit_el.attrib.get("ac") or hit_el.attrib.get("id") or "-").strip() or "-"
+        hit_def = (hit_el.attrib.get("description") or accession).strip() or accession
+        species, strain = parse_species_and_strain(hit_def)
+
+        fields = {child.tag.split("}", 1)[-1]: child for child in alignment_el}
+
+        def _field_text(name: str, default: str) -> str:
+            el = fields.get(name)
+            if el is None or el.text is None:
+                return default
+            val = el.text.strip()
+            return val if val else default
+
+        try:
+            identity_pct = round(float(_field_text("identity", "0")), 2)
+        except ValueError:
+            identity_pct = 0.0
+        try:
+            bit_score = round(float(_field_text("bits", "0")), 1)
+        except ValueError:
+            bit_score = 0.0
+        evalue = _field_text("expectation", "0.0")
+        try:
+            gaps = int(float(_field_text("gaps", "0")))
+        except ValueError:
+            gaps = 0
+
+        query_seq_el = fields.get("querySeq")
+        query_seq_text = (
+            "".join((query_seq_el.text or "").split()) if query_seq_el is not None else ""
+        )
+        q_start = 0
+        q_end = 0
+        if query_seq_el is not None:
+            try:
+                q_start = int(query_seq_el.attrib.get("start", "0"))
+                q_end = int(query_seq_el.attrib.get("end", "0"))
+            except ValueError:
+                q_start, q_end = 0, 0
+        q_span = abs(q_end - q_start) + 1 if (q_start or q_end) else len(query_seq_text)
+        align_len = len(query_seq_text) or q_span
+        query_cover_pct = round(min(100.0, (q_span / max(1, query_len)) * 100.0), 2)
+        mismatches = max(0, int(round(align_len * (1.0 - identity_pct / 100.0))) - gaps)
+
+        hits.append(
+            BlastHit(
+                rank=len(hits) + 1,
+                accession=accession,
+                species=species,
+                strain=strain,
+                identity_pct=identity_pct,
+                query_cover_pct=query_cover_pct,
+                evalue=evalue,
+                bit_score=bit_score,
+                align_len=align_len,
+                mismatches=mismatches,
+                gaps=gaps,
+                hit_def=hit_def,
+            )
+        )
+    return hits
 
 
 def _get_ebi_submit_delay(submit_delay: Optional[float]) -> float:
@@ -1144,6 +1231,22 @@ def _raise_for_ebi_status(resp: Any) -> None:
     resp.raise_for_status()
 
 
+def _ebi_get_with_retry(url: str, timeout: int) -> Any:
+    """Perform an EBI GET request with exponential backoff retries on transient HTTP 5xx."""
+    for transient_attempt in range(len(_EBI_TRANSIENT_BACKOFFS) + 1):
+        resp = _http_get(url, timeout=timeout)
+        status_code = getattr(resp, "status_code", 200)
+        if (
+            status_code in _EBI_TRANSIENT_STATUS_CODES
+            and transient_attempt < len(_EBI_TRANSIENT_BACKOFFS)
+        ):
+            time.sleep(_EBI_TRANSIENT_BACKOFFS[transient_attempt])
+            continue
+        _raise_for_ebi_status(resp)
+        return resp
+    raise RuntimeError("EMBL-EBI BLAST HTTP request failed after retries.")
+
+
 def query_ebi(
     sequence: str,
     database: str = "em_ncr_std_pro",
@@ -1165,10 +1268,13 @@ def query_ebi(
 
     effective_submit_delay = _get_ebi_submit_delay(submit_delay)
     effective_retry_delay = 20.0 if retry_delay is None else max(0.0, float(retry_delay))
-    attempts = max(0, int(max_retries)) + 1
+    max_rate_limit_retries = max(0, int(max_retries))
+    max_transient_retries = len(_EBI_TRANSIENT_BACKOFFS)
+    rate_limit_retries = 0
+    transient_retries = 0
 
     run_resp: Any = None
-    for attempt in range(attempts):
+    while True:
         _wait_ebi_submit_slot(effective_submit_delay)
         run_resp = _http_post(
             f"{EBI_BLAST_BASE_URL}/run",
@@ -1191,12 +1297,21 @@ def query_ebi(
             raw_text = getattr(run_resp, "text", "")
             desc = _extract_ebi_error(raw_text)
             if _is_ebi_rate_limit(status_code, f"{raw_text}\n{desc}"):
-                if attempt < attempts - 1:
-                    backoff = effective_retry_delay * (attempt + 1)
+                if rate_limit_retries < max_rate_limit_retries:
+                    rate_limit_retries += 1
+                    backoff = effective_retry_delay * rate_limit_retries
                     if backoff > 0.0:
                         time.sleep(backoff)
                     continue
                 raise EbiRateLimitError(_format_ebi_rate_limit_message(desc, status_code))
+            if (
+                status_code in _EBI_TRANSIENT_STATUS_CODES
+                and transient_retries < max_transient_retries
+            ):
+                backoff = _EBI_TRANSIENT_BACKOFFS[transient_retries]
+                transient_retries += 1
+                time.sleep(backoff)
+                continue
             raise RuntimeError(f"EMBL-EBI BLAST HTTP {status_code}: {desc}")
         run_resp.raise_for_status()
         break
@@ -1210,8 +1325,10 @@ def query_ebi(
     max_consecutive_poll_errors = 3
     while elapsed <= max_wait_seconds:
         try:
-            st_resp = _http_get(f"{EBI_BLAST_BASE_URL}/status/{job_id}", timeout=timeout)
-            _raise_for_ebi_status(st_resp)
+            st_resp = _ebi_get_with_retry(
+                f"{EBI_BLAST_BASE_URL}/status/{job_id}",
+                timeout=timeout,
+            )
             consecutive_poll_errors = 0
         except requests.exceptions.RequestException:
             consecutive_poll_errors += 1
@@ -1222,11 +1339,16 @@ def query_ebi(
             continue
         status = st_resp.text.strip().upper()
         if status == "FINISHED":
-            xml_resp = _http_get(
+            xml_resp = _ebi_get_with_retry(
                 f"{EBI_BLAST_BASE_URL}/result/{job_id}/xml",
                 timeout=timeout,
             )
-            _raise_for_ebi_status(xml_resp)
+            if "<EBIApplicationResult" in xml_resp.text:
+                return _parse_ebi_xml(
+                    xml_resp.text,
+                    query_len=len(clean_seq),
+                    max_hits=hitlist_size,
+                )
             return _parse_blast_xml(xml_resp.text, max_hits=hitlist_size)
         if status in ("FAILURE", "ERROR", "NOT_FOUND"):
             raise RuntimeError(f"EMBL-EBI BLAST başarısız oldu (status={status}, job={job_id}).")
