@@ -10,6 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Languages: EN / TR](https://img.shields.io/badge/languages-EN%20%7C%20TR-blue.svg)](README.tr.md)
 [![Tests: 215 passing](https://img.shields.io/badge/tests-215%20passing-brightgreen.svg)](#testing--development)
+[![Built with AI / Vibe Coding](https://img.shields.io/badge/Built%20with-AI%20%2F%20Vibe%20Coding-purple.svg)](#development--ai-acknowledgment)
 
 **English** | [Türkçe (README.tr.md)](README.tr.md)
 
@@ -382,6 +383,12 @@ python3 -m pytest -v
 ```
 
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+---
+
+## Development & AI Acknowledgment
+
+The concept, architecture, domain requirements, and full direction of `sanger-cli` were crafted and validated by the author through **AI-assisted development (*vibe coding*)**. Every bioinformatics workflow, terminal UI interaction, and edge case was iteratively designed, tested, and verified in collaboration with AI coding assistants.
 
 ---
 

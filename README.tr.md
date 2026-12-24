@@ -10,6 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/lisans-MIT-green.svg)](LICENSE)
 [![Languages: EN / TR](https://img.shields.io/badge/diller-EN%20%7C%20TR-blue.svg)](README.md)
 [![Tests: 215 passing](https://img.shields.io/badge/testler-215%20ge%C3%A7ti-brightgreen.svg)](#test-ve-geli%C5%9Ftirme)
+[![Yapay Zeka / Vibe Coding ile Geliştirildi](https://img.shields.io/badge/Yapay%20Zeka-Vibe%20Coding-purple.svg)](#geli%C5%9Ftirme-ve-yapay-zeka-notu)
 
 [English (README.md)](README.md) | **Türkçe**
 
@@ -382,6 +383,12 @@ python3 -m pytest -v
 ```
 
 Katkılarınız memnuniyetle karşılanır! Pull request açmadan önce [CONTRIBUTING.md](CONTRIBUTING.md) rehberine göz atabilirsiniz.
+
+---
+
+## Geliştirme ve Yapay Zeka Notu
+
+`sanger-cli` projesinin fikri, mimarisi, alan gereksinimleri ve tüm yönlendirmesi, yazar tarafından **yapay zeka destekli geliştirme (*vibe coding*)** yaklaşımıyla oluşturulmuş ve doğrulanmıştır. Her biyoinformatik iş akışı, terminal arayüzü etkileşimi ve sınır durumları yapay zeka kodlama asistanlarıyla yinelemeli olarak tasarlanmış, test edilmiş ve onaylanmıştır.
 
 ---
 
