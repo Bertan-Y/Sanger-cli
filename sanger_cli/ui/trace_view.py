@@ -1,9 +1,13 @@
-"""Terminal chromatogram, quality-colored sequence, and Phred bar renderer."""
+"""Terminal chromatogram, quality-colored sequence, and Phred bar renderer.
+
+Uses strictly 1-cell monospace Unicode glyphs (no Braille U+2800..U+28FF) so
+borders and aligned columns stay pixel-perfect across Linux, macOS, and Windows.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from ..ab1_io import parse_fastq, read_ab1
 from ..i18n import t
@@ -12,14 +16,8 @@ from .quality import base_quality_tier
 from .theme import pad_visible, style, truncate_plain
 
 _BLOCKS = "▁▂▃▄▅▆▇█"
-_BRAILLE_BASE = 0x2800
-_BRAILLE_DOTS = (
-    (0x01, 0x08),
-    (0x02, 0x10),
-    (0x04, 0x20),
-    (0x40, 0x80),
-)
 _CHANNELS = ("A", "T", "G", "C")
+_ROW_LABEL_WIDTH = 5  # e.g. "Baz  ", "Pik  ", "QV   ", "Het  "
 
 
 @dataclass
@@ -87,130 +85,86 @@ def pick_interesting_window(
     return min(40, max(0, (n - window_bases) // 4))
 
 
-def _sample_channel_heights(
-    data: TracePreviewData,
-    start_idx: int,
-    end_idx: int,
-    num_px: int,
-    px_height: int,
-) -> Tuple[List[List[int]], List[int]]:
-    """Sample normalized trace heights (0..px_height-1) across num_px x-positions."""
-    empty = [[0] * num_px for _ in _CHANNELS]
-    if not data.traces or not data.peak_locations or end_idx <= start_idx:
-        return empty, [0] * num_px
-
-    ploc = data.peak_locations
-    p_start = ploc[max(0, min(start_idx, len(ploc) - 1))]
-    p_end = ploc[max(0, min(end_idx - 1, len(ploc) - 1))]
-    if p_end <= p_start:
-        p_end = p_start + max(1, (end_idx - start_idx) * 10)
-    span_pad = max(2, int((p_end - p_start) / max(1, end_idx - start_idx) * 0.5))
-    lo = max(0, p_start - span_pad)
-    hi = p_end + span_pad
-
-    raw_len = min(len(data.traces[ch]) for ch in _CHANNELS)
-    if raw_len == 0:
-        return empty, [0] * num_px
-    hi = min(hi, raw_len - 1)
-    if hi <= lo:
-        return empty, [0] * num_px
-
-    sampled: List[List[float]] = [[0.0] * num_px for _ in _CHANNELS]
-    max_val = 1.0
-    for x in range(num_px):
-        pos = lo + (hi - lo) * (x / max(1, num_px - 1))
-        idx = max(0, min(raw_len - 1, int(round(pos))))
-        for ci, ch in enumerate(_CHANNELS):
-            v = float(max(0, data.traces[ch][idx]))
-            sampled[ci][x] = v
-            if v > max_val:
-                max_val = v
-
-    heights: List[List[int]] = [[0] * num_px for _ in _CHANNELS]
-    dominant = [0] * num_px
-    for x in range(num_px):
-        best_c = 0
-        best_v = -1.0
-        for ci in range(len(_CHANNELS)):
-            v = sampled[ci][x]
-            if v > best_v:
-                best_v = v
-                best_c = ci
-            heights[ci][x] = max(0, min(px_height - 1, int(round((v / max_val) * (px_height - 1)))))
-        dominant[x] = best_c
-    return heights, dominant
+def _row_prefix(label: str, *, use_color: Optional[bool] = None) -> str:
+    """Format a fixed-width row label prefix so every aligned track starts at the same column."""
+    padded = truncate_plain(label, _ROW_LABEL_WIDTH - 1).ljust(_ROW_LABEL_WIDTH)
+    return style(padded, "muted", use_color=use_color)
 
 
-def _render_braille_trace(
+def _compute_peak_metrics(
     data: TracePreviewData,
     start_idx: int,
     seq_slice: str,
-    qual_slice: Sequence[int],
+) -> Tuple[List[int], List[str], Set[int]]:
+    """Compute per-base normalized peak amplitudes (0..7), dominant channels, and mixed/het indices."""
+    n_bases = len(seq_slice)
+    mixed: Set[int] = set()
+    dominant_ch: List[str] = []
+    raw_amps: List[float] = []
+
+    has_trace = bool(data.traces and data.peak_locations)
+    raw_len = min(len(data.traces[ch]) for ch in _CHANNELS) if has_trace and data.traces else 0
+
+    for bi in range(n_bases):
+        b = seq_slice[bi].upper()
+        gi = start_idx + bi
+        if b not in _CHANNELS:
+            mixed.add(bi)
+
+        if has_trace and data.traces and raw_len > 0 and gi < len(data.peak_locations):
+            idx = max(0, min(raw_len - 1, data.peak_locations[gi]))
+            ch_vals = [(data.traces[ch][idx], ch) for ch in _CHANNELS]
+            ch_vals.sort(key=lambda item: item[0], reverse=True)
+            top_v, top_ch = ch_vals[0]
+            sec_v = ch_vals[1][0] if len(ch_vals) > 1 else 0
+            raw_amps.append(float(max(0, top_v)))
+            dominant_ch.append(top_ch)
+            if top_v > 0 and (sec_v / top_v) >= 0.35:
+                mixed.add(bi)
+        else:
+            raw_amps.append(0.0)
+            dominant_ch.append(b if b in _CHANNELS else "N")
+
+    max_amp = max(raw_amps) if raw_amps else 0.0
+    levels: List[int] = []
+    for val in raw_amps:
+        if max_amp <= 0.0:
+            levels.append(0)
+        else:
+            lvl = int(round((val / max_amp) * (len(_BLOCKS) - 1)))
+            levels.append(max(0, min(len(_BLOCKS) - 1, lvl)))
+    return levels, dominant_ch, mixed
+
+
+def _render_ruler_rows(
+    start_idx: int,
+    n_bases: int,
     *,
     cell_step: int = 2,
-    rows: int = 3,
-    color_mode: str = "quality",
     use_color: Optional[bool] = None,
-) -> List[str]:
-    """Render a multi-row Unicode Braille Sanger chromatogram trace."""
-    n_bases = len(seq_slice)
-    if n_bases == 0 or not data.traces or not data.peak_locations:
-        return []
+) -> Tuple[str, str]:
+    """Render 1-cell position numbers and tick row aligned to base columns."""
+    total_cols = n_bases * cell_step
+    num_buf = [" "] * total_cols
+    tick_buf = [" "] * total_cols
 
-    cols = n_bases * cell_step
-    num_px = cols * 2
-    px_height = rows * 4
-    heights, dominant_ch = _sample_channel_heights(
-        data, start_idx, start_idx + n_bases, num_px, px_height
+    for bi in range(n_bases):
+        pos = start_idx + bi + 1  # 1-based sequence coordinate
+        col = bi * cell_step
+        if pos % 5 == 0 or bi == 0:
+            tick_buf[col] = "│"
+            lbl = str(pos)
+            # Only write number if it fits without colliding with existing characters
+            if col + len(lbl) <= total_cols and all(num_buf[col + k] == " " for k in range(len(lbl))):
+                # Keep a 1-space gap from previous digits when possible
+                if col == 0 or num_buf[col - 1] == " ":
+                    for k, ch in enumerate(lbl):
+                        num_buf[col + k] = ch
+
+    return (
+        style("".join(num_buf), "muted", use_color=use_color),
+        style("".join(tick_buf), "muted", use_color=use_color),
     )
-
-    grid = [[0] * cols for _ in range(rows)]
-    for ci in range(len(_CHANNELS)):
-        ch_h = heights[ci]
-        for x in range(num_px):
-            y1 = ch_h[x]
-            y0 = ch_h[x - 1] if x > 0 else y1
-            y_lo, y_hi = (y0, y1) if y0 <= y1 else (y1, y0)
-            col = x // 2
-            sub_x = x % 2
-            for y_val in range(y_lo, y_hi + 1):
-                inv_y = (px_height - 1) - y_val
-                row = inv_y // 4
-                sub_y = inv_y % 4
-                if 0 <= row < rows and 0 <= col < cols:
-                    grid[row][col] |= _BRAILLE_DOTS[sub_y][sub_x]
-
-    # Identify heterozygous/mixed columns for complex channel view
-    mixed_bases = set()
-    if color_mode == "channel" and data.traces and data.peak_locations:
-        raw_len = min(len(data.traces[ch]) for ch in _CHANNELS)
-        for bi in range(n_bases):
-            gi = start_idx + bi
-            if gi < len(data.peak_locations) and raw_len > 0:
-                idx = max(0, min(raw_len - 1, data.peak_locations[gi]))
-                amps = sorted((data.traces[ch][idx] for ch in _CHANNELS), reverse=True)
-                if amps[0] > 0 and (amps[1] / amps[0]) >= 0.35:
-                    mixed_bases.add(bi)
-
-    lines: List[str] = []
-    for r in range(rows):
-        parts: List[str] = []
-        for col in range(cols):
-            bits = grid[r][col]
-            char = chr(_BRAILLE_BASE + bits) if bits else " "
-            bi = min(n_bases - 1, col // cell_step)
-            if color_mode == "channel":
-                if bi in mixed_bases and bits:
-                    token = "base_N"
-                else:
-                    ch_idx = dominant_ch[min(num_px - 1, col * 2)]
-                    token = f"base_{_CHANNELS[ch_idx]}"
-            else:
-                q = qual_slice[bi] if bi < len(qual_slice) else 0
-                token = base_quality_tier(q, seq_slice[bi])
-            parts.append(style(char, token, use_color=use_color) if bits else " ")
-        lines.append("".join(parts))
-    return lines
 
 
 def _render_base_row(
@@ -235,6 +189,28 @@ def _render_base_row(
     return "".join(parts)
 
 
+def _render_signal_row(
+    levels: Sequence[int],
+    dominant_ch: Sequence[str],
+    mixed: Set[int],
+    *,
+    cell_step: int = 2,
+    use_color: Optional[bool] = None,
+) -> str:
+    """Render 1-cell block amplitude heights for AB1 trace peaks."""
+    parts: List[str] = []
+    pad = " " * max(0, cell_step - 1)
+    for idx, lvl in enumerate(levels):
+        block = _BLOCKS[max(0, min(len(_BLOCKS) - 1, lvl))]
+        ch = dominant_ch[idx] if idx < len(dominant_ch) else "N"
+        if idx in mixed:
+            token = "base_N"
+        else:
+            token = f"base_{ch}" if ch in _CHANNELS else "base_N"
+        parts.append(style(block, token, use_color=use_color) + pad)
+    return "".join(parts)
+
+
 def _render_quality_blocks(
     seq_slice: str,
     qual_slice: Sequence[int],
@@ -254,20 +230,39 @@ def _render_quality_blocks(
     return "".join(parts)
 
 
+def _render_het_row(
+    n_bases: int,
+    mixed: Set[int],
+    *,
+    cell_step: int = 2,
+    use_color: Optional[bool] = None,
+) -> str:
+    """Render 1-cell ▲ markers under mixed/heterozygous peaks or N calls."""
+    parts: List[str] = []
+    pad = " " * max(0, cell_step - 1)
+    for idx in range(n_bases):
+        if idx in mixed:
+            parts.append(style("▲", "base_N", bold=True, use_color=use_color) + pad)
+        else:
+            parts.append(" " + pad)
+    return "".join(parts)
+
+
 def render_basic_sequence_preview(
     data: Optional[TracePreviewData],
     *,
     start_idx: Optional[int] = None,
-    window_bases: int = 24,
+    window_bases: int = 32,
     width: int = 78,
     use_color: Optional[bool] = None,
 ) -> List[str]:
-    """Render calm, quality-colored sequence + Braille trace + Phred bars for Basic mode."""
+    """Render font-independent, quality-colored sequence + ruler + Phred bars for Basic mode."""
     if data is None or not data.sequence:
         return [style(t("ui.basic.no_trace"), "muted", use_color=use_color)]
 
     cell_step = 2
-    max_bases = max(12, min(window_bases, max(12, (width - 2) // cell_step)))
+    usable_cols = max(24, width - _ROW_LABEL_WIDTH)
+    max_bases = max(12, min(window_bases, usable_cols // cell_step))
     n = len(data.sequence)
     if start_idx is None:
         s_idx = pick_interesting_window(data.sequence, data.qualities, window_bases=max_bases)
@@ -286,23 +281,26 @@ def render_basic_sequence_preview(
         start=s_idx + 1,
         end=e_idx,
     )
+    legend_plain = f"■ {t('ui.quality.high_l')}  ■ {t('ui.quality.medium_l')}  ■ {t('ui.quality.low_l')}"
     legend = (
         f"{style('■', 'high', use_color=use_color)} {t('ui.quality.high_l')}  "
         f"{style('■', 'medium', use_color=use_color)} {t('ui.quality.medium_l')}  "
         f"{style('■', 'low', use_color=use_color)} {t('ui.quality.low_l')}"
     )
-    gap = max(2, width - len(header_left) - len(f"■ {t('ui.quality.high_l')}  ■ {t('ui.quality.medium_l')}  ■ {t('ui.quality.low_l')}"))
+    gap = max(2, width - len(header_left) - len(legend_plain))
+
+    num_row, tick_row = _render_ruler_rows(s_idx, len(seq_slice), cell_step=cell_step, use_color=use_color)
+    indent = " " * _ROW_LABEL_WIDTH
     lines = [
         style(header_left, "muted", use_color=use_color) + (" " * gap) + legend,
         "",
-        "  " + _render_base_row(seq_slice, qual_slice, cell_step=cell_step, color_mode="quality", use_color=use_color),
+        indent + num_row,
+        indent + tick_row,
+        _row_prefix(t("ui.trace.row_base"), use_color=use_color)
+        + _render_base_row(seq_slice, qual_slice, cell_step=cell_step, color_mode="quality", use_color=use_color),
+        _row_prefix(t("ui.trace.row_qv"), use_color=use_color)
+        + _render_quality_blocks(seq_slice, qual_slice, cell_step=cell_step, use_color=use_color),
     ]
-    if data.traces and data.peak_locations:
-        trace_lines = _render_braille_trace(
-            data, s_idx, seq_slice, qual_slice, cell_step=cell_step, rows=3, color_mode="quality", use_color=use_color
-        )
-        lines.extend("  " + ln for ln in trace_lines)
-    lines.append("  " + _render_quality_blocks(seq_slice, qual_slice, cell_step=cell_step, use_color=use_color))
     return lines
 
 
@@ -310,19 +308,20 @@ def render_complex_chromatogram(
     data: Optional[TracePreviewData],
     *,
     start_idx: Optional[int] = None,
-    window_bases: int = 24,
-    width: int = 58,
+    window_bases: int = 38,
+    width: int = 96,
     use_color: Optional[bool] = None,
 ) -> List[str]:
-    """Render framed 4-channel Sanger chromatogram preview for Complex mode."""
-    inner = max(36, width - 4)
+    """Render full-width, zero-Braille framed 4-channel Sanger chromatogram for Complex mode."""
+    inner = max(40, width - 4)
     cell_step = 2
-    max_bases = max(12, min(window_bases, inner // cell_step))
+    usable_cols = max(24, inner - _ROW_LABEL_WIDTH)
+    max_bases = max(12, min(window_bases, usable_cols // cell_step))
     border = lambda ch: style(ch, "cx_border", use_color=use_color)
 
     if data is None or not data.sequence:
-        title = f" {t('ui.complex.chrom_empty')} "
-        top = border("╭─") + style(title, "cx_cyan", use_color=use_color) + border("─" * max(1, inner + 1 - len(title)) + "╮")
+        title = truncate_plain(f" {t('ui.complex.chrom_empty')} ", inner + 1)
+        top = border("╭─") + style(title, "cx_cyan", use_color=use_color) + border("─" * max(0, inner + 1 - len(title)) + "╮")
         body = border("│ ") + pad_visible(style(t("ui.basic.no_trace"), "muted", use_color=use_color), inner) + border(" │")
         bot = border("╰" + "─" * (inner + 2) + "╯")
         return [top, body, bot]
@@ -338,7 +337,8 @@ def render_complex_chromatogram(
     if len(qual_slice) < len(seq_slice):
         qual_slice = list(qual_slice) + [0] * (len(seq_slice) - len(qual_slice))
 
-    title_plain = f" {t('ui.complex.chrom_title', filename=truncate_plain(data.filename, 20), start=s_idx + 1, end=e_idx)} "
+    fname_max = max(16, min(36, inner - 26))
+    title_plain = f" {t('ui.complex.chrom_title', filename=truncate_plain(data.filename, fname_max), start=s_idx + 1, end=e_idx)} "
     title_plain = truncate_plain(title_plain, inner + 1)
     top = (
         border("╭─")
@@ -346,22 +346,38 @@ def render_complex_chromatogram(
         + border("─" * max(0, inner + 1 - len(title_plain)) + "╮")
     )
 
+    num_row, tick_row = _render_ruler_rows(s_idx, len(seq_slice), cell_step=cell_step, use_color=use_color)
+    levels, dominant_ch, mixed = _compute_peak_metrics(data, s_idx, seq_slice)
+    indent = " " * _ROW_LABEL_WIDTH
+
     content: List[str] = [
-        _render_base_row(seq_slice, qual_slice, cell_step=cell_step, color_mode="channel", use_color=use_color)
+        indent + num_row,
+        indent + tick_row,
+        _row_prefix(t("ui.trace.row_base"), use_color=use_color)
+        + _render_base_row(seq_slice, qual_slice, cell_step=cell_step, color_mode="channel", use_color=use_color),
     ]
     if data.traces and data.peak_locations:
-        content.extend(
-            _render_braille_trace(
-                data, s_idx, seq_slice, qual_slice, cell_step=cell_step, rows=4, color_mode="channel", use_color=use_color
-            )
+        content.append(
+            _row_prefix(t("ui.trace.row_sig"), use_color=use_color)
+            + _render_signal_row(levels, dominant_ch, mixed, cell_step=cell_step, use_color=use_color)
         )
-    content.append(_render_quality_blocks(seq_slice, qual_slice, cell_step=cell_step, use_color=use_color))
+    content.append(
+        _row_prefix(t("ui.trace.row_qv"), use_color=use_color)
+        + _render_quality_blocks(seq_slice, qual_slice, cell_step=cell_step, use_color=use_color)
+    )
+    content.append(
+        _row_prefix(t("ui.trace.row_het"), use_color=use_color)
+        + _render_het_row(len(seq_slice), mixed, cell_step=cell_step, use_color=use_color)
+    )
+
+    het_note = f"{style('▲', 'base_N', bold=True, use_color=use_color)} {style('het/N', 'base_N', use_color=use_color)}"
     legend = (
         f"{style('A', 'base_A', bold=True, use_color=use_color)} "
         f"{style('T', 'base_T', bold=True, use_color=use_color)} "
         f"{style('G', 'base_G', bold=True, use_color=use_color)} "
-        f"{style('C', 'base_C', bold=True, use_color=use_color)} "
-        f"{style('het/N', 'base_N', use_color=use_color)}  "
+        f"{style('C', 'base_C', bold=True, use_color=use_color)}   "
+        f"{het_note}   "
+        f"{style('▁..█ Q0..45', 'muted', use_color=use_color)}   "
         f"{style(f'{s_idx + 1}..{e_idx} bp', 'muted', use_color=use_color)}"
     )
     content.append(legend)

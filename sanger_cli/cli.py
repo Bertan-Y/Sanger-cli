@@ -439,7 +439,7 @@ def _run_and_present_qc(
 
     with DnaSpinner(f"QC ({len(file_paths)})..."):
         results, _ = analyze_files(file_paths, thresholds=th, out_dir=work_dir, write_txt=False)
-    outcome = run_qc_inspector(results, th)
+    outcome = run_qc_inspector(results, th, work_dir=work_dir)
     action = outcome.get("action", "prompt_reports")
 
     if action == "recall":

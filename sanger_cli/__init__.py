@@ -1,6 +1,6 @@
 """sanger-cli: Sanger dizileme (.ab1) kalite kontrol, base recall, format dönüşümü ve NCBI BLAST aracı."""
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 
 from .ab1_io import (
     FASTA_EXTENSIONS,
