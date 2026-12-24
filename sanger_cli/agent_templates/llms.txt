@@ -1,0 +1,48 @@
+# sanger-cli
+
+> Command-line and MCP toolkit for Sanger (`.ab1`) & FASTQ quality control, chromatogram trace re-calling, primer/vector screening, F+R assembly, variant calling, format conversion, and parallel multi-database BLAST Excel reporting.
+
+## Quick Decision Tree (LLM / Agent Workflow)
+
+When a user provides a file or folder of sequencing reads:
+
+1. **Discover first (read-only):** Run `sanger-cli inspect <path> --json --no-input` to list files, detect F+R pairs, compute a quick QC summary, and see `suggested_next_commands`.
+2. **Check environment:** Run `sanger-cli doctor --json --no-input` to verify Rust/Python engine, optional tools (`blastn`, `biopython`, `mcp`), and available subcommands.
+3. **Verify flags before invoking:** Run `sanger-cli describe <command> --json --no-input` whenever you are unsure of a flag name or preset.
+4. **Plan & confirm before writing or network calls:** Show `--dry-run --json --no-input` before long BLAST queries or file-writing steps and ask the user for confirmation.
+5. **Run non-interactively:** Always pass `--json --no-input` (or call the `sanger_*` MCP tools). Never invoke bare `sanger-cli` without a subcommand.
+6. **Report strictly from Envelope v1 JSON:** Cite metrics, flags, and file paths (`sha256`) only from `summary`, `data`, `uncertainty_flags`, and `artifacts`.
+
+## Anti-Hallucination Rules
+
+1. **Never invent flag names.** If unsure, run `sanger-cli describe <command> --json`.
+2. **Never guess species or organism names** without running BLAST.
+3. **Never state a definitive species name** if identity is `<97%` or any of `AMBIGUOUS_TOP_HITS`, `TAXONOMIC_WARNING`, or `MIXED_TEMPLATE_SUSPECT` flags is present; report the uncertainty explicitly.
+4. **Never fabricate or estimate numbers.** Take all numeric values (length, QV, Q20%, CRL20, identity, variant, e-value, bit-score) strictly from `summary`, `data`, or `artifacts` in `--json` output.
+5. **Preview destructive or network actions.** Before long network calls or file-writing steps, run with `--dry-run` and obtain user approval.
+6. **Never invoke bare `sanger-cli`.** Always supply a subcommand with `--json --no-input` (or use the MCP `sanger_*` tools).
+
+## Core Commands
+
+- `sanger-cli inspect <path> --json --no-input` — Read-only directory/file discovery and F+R pair detection
+- `sanger-cli doctor --json --no-input` — Environment diagnostics (engine, BLAST, Python/MCP deps)
+- `sanger-cli describe [command] --json --no-input` — Introspect subcommands, flags, JSON schemas (`--presets`, `--providers`)
+- `sanger-cli qc -d <dir> --json --no-input` — Sanger/FASTQ quality control report
+- `sanger-cli recall <file.ab1> --json --no-input` — Chromatogram trace base re-calling
+- `sanger-cli screen -d <dir> --json --no-input` — Primer/vector contamination screening
+- `sanger-cli assemble -d <dir> --json --no-input` — Forward + Reverse read pairing & contig assembly
+- `sanger-cli variant <file> --ref <ref> --json --no-input` — Variant calling & CDS annotation
+- `sanger-cli convert <mode> -d <dir> --dry-run --json --no-input` — Batch format conversion (`ab12fasta`, `ab12fastq`, `fasta2fastq`)
+- `sanger-cli blast -d <dir> --db <db> --dry-run --json --no-input` — Multi-database parallel BLAST Excel report
+- `sanger-cli pipeline -d <dir> --preset <preset> --dry-run --json --no-input` — End-to-end automated pipeline
+- `sanger-cli init-agent --target <cursor|claude|antigravity|generic> --json` — Generate agent onboarding files
+
+## MCP Setup
+
+```bash
+pip install "sanger-cli[mcp]"
+sanger-cli mcp --config-snippet --json
+sanger-cli mcp --list-tools --json
+```
+
+Use the JSON snippet returned by `sanger-cli mcp --config-snippet --json` inside your MCP client configuration (Claude Desktop, Cursor, Antigravity).
