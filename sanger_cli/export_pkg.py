@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+from ._backend import get_core_module
 from .ab1_io import FASTA_EXTENSIONS, format_fasta, parse_fasta, parse_fastq, read_ab1
 from .qc import QCThresholds, evaluate_sample
 
@@ -81,24 +82,32 @@ def _read_seq_file(path: Path) -> Tuple[str, str]:
 def _write_identity_matrix(aligned_records: Sequence[Tuple[str, str]], out_path: Path) -> Path:
     names = [name for name, _ in aligned_records]
     seqs = [seq.upper() for _, seq in aligned_records]
+    core = get_core_module()
+    mat: Optional[List[List[float]]] = None
+    if core is not None and hasattr(core, "pairwise_identity_matrix_py"):
+        mat = core.pairwise_identity_matrix_py(seqs)
     with out_path.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh, delimiter="\t")
         writer.writerow(["Sample", *names])
         for i, n_i in enumerate(names):
             row: List[str] = [n_i]
-            s_i = seqs[i]
-            for j in range(len(names)):
-                s_j = seqs[j]
-                comp = 0
-                match = 0
-                for a, b in zip(s_i, s_j):
-                    if a == "-" or b == "-":
-                        continue
-                    comp += 1
-                    if a == b:
-                        match += 1
-                pct = (match / comp * 100.0) if comp > 0 else 0.0
-                row.append(f"{pct:.2f}")
+            if mat is not None:
+                for val in mat[i]:
+                    row.append(f"{val:.2f}")
+            else:
+                s_i = seqs[i]
+                for j in range(len(names)):
+                    s_j = seqs[j]
+                    comp = 0
+                    match = 0
+                    for a, b in zip(s_i, s_j):
+                        if a == "-" or b == "-":
+                            continue
+                        comp += 1
+                        if a == b:
+                            match += 1
+                    pct = (match / comp * 100.0) if comp > 0 else 0.0
+                    row.append(f"{pct:.2f}")
             writer.writerow(row)
     return out_path
 

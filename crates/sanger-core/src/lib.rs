@@ -3,8 +3,10 @@
 pub mod abif;
 pub mod align;
 pub mod fastx;
+pub mod inspect;
 pub mod qc;
 pub mod recall;
+pub mod screen;
 pub mod search;
 pub mod trim;
 pub mod variant;

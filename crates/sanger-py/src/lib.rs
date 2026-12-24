@@ -694,6 +694,97 @@ fn call_variants_py(
     Ok(out.into())
 }
 
+/// Screen a sequence for vector/polylinker residue hits (forward and revcomp).
+#[pyfunction]
+#[pyo3(signature = (seq, vectors, min_match=18, max_mismatches=2))]
+fn screen_vectors_py(
+    py: Python<'_>,
+    seq: &str,
+    vectors: Vec<(String, String)>,
+    min_match: usize,
+    max_mismatches: usize,
+) -> Vec<(String, usize, usize)> {
+    let s = seq.to_string();
+    py.allow_threads(|| {
+        sanger_core::screen::screen_vectors(&s, &vectors, min_match, max_mismatches)
+    })
+}
+
+/// Detect likely dye-blob artifacts in the first `scan_bp` bases.
+#[pyfunction]
+#[pyo3(signature = (p1am, qualities=None, scan_bp=60))]
+fn detect_dye_blobs_py(
+    p1am: Vec<i32>,
+    qualities: Option<Vec<u8>>,
+    scan_bp: usize,
+) -> Vec<(usize, usize, String)> {
+    let q = qualities.unwrap_or_default();
+    sanger_core::screen::detect_dye_blobs(&p1am, &q, scan_bp)
+}
+
+/// Detect mixed-template signal using secondary/primary peak ratio (P2AM/P1AM).
+#[pyfunction]
+#[pyo3(signature = (p1am, p2am, ratio_threshold=0.35, min_fraction=0.15))]
+fn detect_mixed_template_py(
+    p1am: Vec<i32>,
+    p2am: Vec<i32>,
+    ratio_threshold: f64,
+    min_fraction: f64,
+) -> (bool, f64) {
+    sanger_core::screen::detect_mixed_template(&p1am, &p2am, ratio_threshold, min_fraction)
+}
+
+/// Inspect multiple `.ab1`/`.fastq`/`.fasta` files in parallel using `rayon`.
+#[pyfunction]
+fn inspect_files_py(py: Python<'_>, paths: Vec<String>) -> PyResult<PyObject> {
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let summaries =
+        py.allow_threads(|| sanger_core::inspect::inspect_files_parallel(&path_bufs));
+
+    let out = PyList::empty(py);
+    for s in summaries {
+        let d = PyDict::new(py);
+        d.set_item("path", s.path)?;
+        d.set_item("filename", s.filename)?;
+        d.set_item("kind", s.kind)?;
+        d.set_item("length", s.length)?;
+        d.set_item("mean_qv", s.mean_qv)?;
+        d.set_item("q20_pct", s.q20_pct)?;
+        d.set_item("crl20", s.crl20)?;
+        d.set_item("clean_peak_pct", s.clean_peak_pct)?;
+        d.set_item("mixed_peak_count", s.mixed_peak_count)?;
+        d.set_item("mixed_template_suspect", s.mixed_template_suspect)?;
+        d.set_item("mixed_fraction", s.mixed_fraction)?;
+        d.set_item("dye_blob_suspect", s.dye_blob_suspect)?;
+        d.set_item("qc_status", s.qc_status)?;
+        d.set_item("error", s.error)?;
+        out.append(d)?;
+    }
+    Ok(out.into())
+}
+
+/// Compute an N x N pairwise sequence identity matrix (0.0..=100.0) in parallel.
+#[pyfunction]
+fn pairwise_identity_matrix_py(py: Python<'_>, seqs: Vec<String>) -> Vec<Vec<f64>> {
+    py.allow_threads(|| sanger_core::align::pairwise_identity_matrix(&seqs))
+}
+
+/// Compute streaming SHA-256 hex digests for multiple files in parallel using `rayon`.
+///
+/// Returns a list of `(hex_digest_or_none, error_or_none)` aligned with `paths`.
+#[pyfunction]
+fn hash_files_parallel_py(py: Python<'_>, paths: Vec<String>) -> Vec<(Option<String>, Option<String>)> {
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let results = py.allow_threads(|| sanger_core::screen::hash_files_parallel(&path_bufs));
+    results
+        .into_iter()
+        .map(|r| match r {
+            Ok(hex) => (Some(hex), None),
+            Err(err) => (None, Some(err)),
+        })
+        .collect()
+}
+
 /// Python extension module `sanger_cli._core`.
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -719,5 +810,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(assemble_pair_py, m)?)?;
     m.add_function(wrap_pyfunction!(batch_assemble_py, m)?)?;
     m.add_function(wrap_pyfunction!(call_variants_py, m)?)?;
+    m.add_function(wrap_pyfunction!(screen_vectors_py, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_dye_blobs_py, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_mixed_template_py, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_files_py, m)?)?;
+    m.add_function(wrap_pyfunction!(pairwise_identity_matrix_py, m)?)?;
+    m.add_function(wrap_pyfunction!(hash_files_parallel_py, m)?)?;
     Ok(())
 }

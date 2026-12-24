@@ -435,4 +435,60 @@ mod tests {
         assert_eq!(results[1].0, "S2");
         assert!(results[1].1.is_err());
     }
+
+    #[test]
+    fn test_pairwise_identity_matrix() {
+        let seqs = vec![
+            "ACGT-A".to_string(),
+            "ACGTTA".to_string(),
+            "TCGT--".to_string(),
+        ];
+        let mat = pairwise_identity_matrix(&seqs);
+        assert_eq!(mat.len(), 3);
+        assert!((mat[0][0] - 100.0).abs() < 1e-9);
+        assert!((mat[0][1] - 100.0).abs() < 1e-9); // '-' skipped in both -> ACGTA == ACGTA
+        assert!((mat[0][2] - 75.0).abs() < 1e-9);  // 4 non-gap cols, 3 match (C,G,T)
+        assert!((mat[1][2] - 75.0).abs() < 1e-9);
+        assert!((mat[2][0] - mat[0][2]).abs() < 1e-9);
+    }
+}
+
+/// Compute an N x N pairwise sequence identity matrix (0.0..=100.0) in parallel.
+///
+/// Mirrors Python `export_pkg._write_identity_matrix`: compares uppercased bases
+/// at each position, skipping columns where either sequence contains `'-'`.
+pub fn pairwise_identity_matrix(seqs: &[String]) -> Vec<Vec<f64>> {
+    let n = seqs.len();
+    let upper: Vec<Vec<u8>> = seqs
+        .iter()
+        .map(|s| s.bytes().map(|b| b.to_ascii_uppercase()).collect())
+        .collect();
+
+    (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let s_i = &upper[i];
+            let mut row = vec![0.0f64; n];
+            for j in 0..n {
+                let s_j = &upper[j];
+                let mut comp = 0usize;
+                let mut matched = 0usize;
+                for (&a, &b) in s_i.iter().zip(s_j.iter()) {
+                    if a == b'-' || b == b'-' {
+                        continue;
+                    }
+                    comp += 1;
+                    if a == b {
+                        matched += 1;
+                    }
+                }
+                row[j] = if comp > 0 {
+                    (matched as f64 / comp as f64) * 100.0
+                } else {
+                    0.0
+                };
+            }
+            row
+        })
+        .collect()
 }
