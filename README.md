@@ -2,12 +2,14 @@
 
 # sanger-cli
 
-**Command-line toolkit for Sanger sequencing (`.ab1`) & FASTQ quality control, chromatogram base re-calling, batch format conversion, and multi-database parallel BLAST Excel reporting.**
+**Dual-mode terminal toolkit (`basic` / `complex`) for Sanger sequencing (`.ab1`) & FASTQ quality control, featuring a live chromatogram + 96-well plate inspector, base re-calling, end-to-end bioinformatics workflows, and multi-database parallel BLAST Excel reporting.**
 
+[![Version: v3.0.0](https://img.shields.io/badge/version-v3.0.0-0ea5e9.svg)](#key-features)
+[![UI Modes: Basic | Complex](https://img.shields.io/badge/UI%20Modes-Basic%20%7C%20Complex-8b5cf6.svg)](#quick-start--interactive-mode)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Languages: EN / TR](https://img.shields.io/badge/languages-EN%20%7C%20TR-blue.svg)](README.tr.md)
-[![Tests: 76 passing](https://img.shields.io/badge/tests-76%20passing-brightgreen.svg)](#testing--development)
+[![Tests: 215 passing](https://img.shields.io/badge/tests-215%20passing-brightgreen.svg)](#testing--development)
 
 **English** | [Türkçe (README.tr.md)](README.tr.md)
 
@@ -17,6 +19,12 @@
 
 ## Key Features
 
+- **Dual-Mode Terminal UI (`--ui basic` / `--ui complex`) & Live QC Inspector**:
+  - **Basic Mode**: Fast, clean table view and guided interactive menu.
+  - **Complex Mode (`--ui complex`)**: Live interactive TUI dashboard:
+    - **Zero-Drift Block Chromatogram**: 4-channel `DATA 9–12` peak traces, base calls, and Phred quality bars aligned in a single column grid (`←`/`→` panning).
+    - **Interactive 96-Well Plate Map (`A01–H12`)**: Pass/fail color coding and **`w` key well reassignment / swap** (persisted to `.sanger_plate_map.json`, with `reset`/`sıfırla` support).
+    - **Shortcuts**: `↑`/`↓` sample selection, `←`/`→` chromatogram pan, `d`/`v` Basic/Complex toggle, `w` well assignment, `r` quick recall, `s` save report.
 - **Sanger (`.ab1`) & FASTQ Quality Control (`qc`)**: Computes read length, Mean QV, Median QV, Q20%, Q30%, CRL20 (Contiguous Read Length at Q≥20), Clean Peak %, and ambiguous (`N`) base counts with customizable pass/fail thresholds and formatted `.txt` reports.
 - **Trace-Based Base Re-calling (`recall`)**: Applies phase-tracking and second-derivative curvature scoring directly on `DATA 9–12` chromatogram traces to rescue low-quality reads, outputting updated `.ab1`, `.fasta`, `.fastq`, and summary files into `base_recall/`.
 - **Batch Format Conversion (`convert`)**: Converts `.ab1` → `.fasta` (with optional `--min-q` quality trimming), `.ab1` → `.fastq`, and `.fasta`/`.fas`/`.fa`/`.fna` → `.fastq` (with configurable `--default-q` Phred score) for single files or entire directories.
@@ -30,6 +38,14 @@
   - **Local FASTA Search**: 2-bit k-mer pre-filtering + banded Smith-Waterman alignment
 - **Interactive Folder Explorer & Settings**: Navigate directories right from the interactive menu (`ls`/`dir`, `..`, `cd <path>`, subfolder entry `d1`/`d2`, `mkdir`, hidden files toggle) and manage language, custom BLAST databases, and BLAST contact email without leaving the CLI.
 - **Full Bilingual Experience (`en` / `tr`)**: Both the interactive/CLI interface and all generated outputs (QC `.txt` reports and BLAST `.xlsx` sheets) are localized in English and Turkish.
+- **End-to-End Bioinformatics Workflow Commands**:
+  - `trace`: In-terminal quality-colored base and chromatogram preview (`--start`, `--width`).
+  - `pipeline`: Single-command end-to-end preset workflow (`--preset 16s|its|coi`, QC → recall → trim → assemble → report + `manifest.json`).
+  - `screen`: Dye-blob, mixed template (`MIXED_TEMPLATE`), vector, and custom primer screening.
+  - `deconvolve`: Heterozygous InDel (double-peak) frameshift deconvolution.
+  - `plate`: SampleSheet (`.csv`/`.tsv`/`.xlsx`) file renaming (`rename`, dry-run / `--apply`) and failed-sample re-sequence list generation (`reseq`).
+  - `export`: Auto-oriented multi-FASTA + `metadata.tsv`, BankIt/BOLD upload template, and optional `mafft`/`muscle` MSA.
+  - `doctor` & `completion`: System/Rust/cache diagnostics (`--json`) and shell tab completion (`bash`/`zsh`/`fish`).
 
 ---
 
@@ -114,18 +130,21 @@ pip install --upgrade https://github.com/Bertan-Y/Sanger-cli/archive/refs/heads/
 Runs on Linux and macOS (incl. Apple Silicon) via Docker:
 
 ```bash
-docker pull ghcr.io/bertan-y/sanger-cli:2.0.0
-docker run --rm -v "$PWD":/data ghcr.io/bertan-y/sanger-cli:2.0.0 --help
+docker pull ghcr.io/bertan-y/sanger-cli:3.0.0
+docker run --rm -v "$PWD":/data ghcr.io/bertan-y/sanger-cli:3.0.0 --help
 ```
 
 ## Quick Start — Interactive Mode
 
-Launch `sanger-cli` without subcommands (or pass a target directory) to open the guided interactive menu:
+Launch `sanger-cli` without subcommands (or pass a target directory) to open the guided interactive menu, or select the UI mode directly with `--ui`:
 
 ```bash
+# Default guided menu (Basic mode)
 sanger-cli
-# or start directly in a data folder:
-sanger-cli /path/to/samples
+sanger-cli --ui basic
+
+# Launch directly in Complex TUI mode (live chromatogram + 96-well plate inspector)
+sanger-cli --ui complex /path/to/samples
 ```
 
 ```text
@@ -238,7 +257,66 @@ sanger-cli variant -d ./samples -r ref.fasta --format vcf -o ./variants
 sanger-cli report -d ./samples -o sanger_report.html --max-traces 96
 ```
 
-### 8. Self-Update (`update`)
+### 8. Terminal Trace Preview (`trace`)
+
+```bash
+# Preview quality-colored bases and DATA 9-12 chromatogram peaks in terminal
+sanger-cli trace sample_A01.ab1 --start 120 --width 30
+```
+
+### 9. End-to-End Preset Pipeline (`pipeline`)
+
+```bash
+# Run full 16S workflow (QC -> recall -> trim -> assemble -> report + manifest.json)
+sanger-cli pipeline -d ./samples --preset 16s -o ./results
+
+# Fungal ITS pipeline with local BLAST database and JSON summary
+sanger-cli pipeline -d ./samples --preset its --with-blast --db-path /data/unite_its.fasta --json
+```
+
+### 10. Dye-Blob, Mixed Template, Vector & Primer Screening (`screen`)
+
+```bash
+# Screen folder for dye-blobs, MIXED_TEMPLATE, and vector/primer contamination
+sanger-cli screen -d ./samples --primers custom_primers.fasta --vectors vectors.fasta
+```
+
+### 11. Heterozygous InDel Deconvolution (`deconvolve`)
+
+```bash
+# Separate overlapping alleles caused by heterozygous frameshift InDels
+sanger-cli deconvolve sample_het.ab1 -r reference.fasta --ratio 0.30
+```
+
+### 12. Plate SampleSheet Rename & Re-sequence List (`plate`)
+
+```bash
+# Preview (dry-run) file renaming from a SampleSheet (.csv/.tsv/.xlsx)
+sanger-cli plate rename -d ./samples --sheet plate_sheet.csv
+
+# Apply renaming on disk and export failed samples for re-sequencing
+sanger-cli plate rename -d ./samples --sheet plate_sheet.csv --apply
+sanger-cli plate reseq -d ./samples -o resequence_list.xlsx
+```
+
+### 13. Multi-FASTA, BankIt/BOLD & MSA Export (`export`)
+
+```bash
+# Auto-orient passing reads, export multi-FASTA + metadata.tsv + BankIt template, and run MSA
+sanger-cli export -d ./samples -o ./export_bundle -r reference.fasta --template bankit --msa
+```
+
+### 14. System Diagnostics & Shell Completion (`doctor` / `completion`)
+
+```bash
+# Check Python, Rust core (sanger-core), external tools (blastn/mafft), and cache health
+sanger-cli doctor --json
+
+# Generate shell tab-completion script (bash, zsh, or fish)
+sanger-cli completion zsh > ~/.zsh/completions/_sanger-cli
+```
+
+### 15. Self-Update (`update`)
 
 ```bash
 # Check if a newer release is available on GitHub

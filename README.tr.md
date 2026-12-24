@@ -2,12 +2,14 @@
 
 # sanger-cli
 
-**Sanger dizileme (`.ab1`) ve FASTQ kalite kontrolü, kromatogram tabanlı base re-calling, toplu format dönüşümü ve çoklu veritabanlı paralel BLAST Excel raporlama komut satırı aracı.**
+**Sanger dizileme (`.ab1`) ve FASTQ kalite kontrolü için çift modlu terminal arayüzü (`basic` / `complex`), canlı kromatogram + 96-kuyu plaka denetçisi, base re-calling, uçtan uca biyoinformatik iş akışları ve çoklu veritabanlı paralel BLAST Excel raporlama aracı.**
 
+[![Sürüm: v3.0.0](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v3.0.0-0ea5e9.svg)](#temel-%C3%B6zellikler)
+[![Arayüz Modları: Basic | Complex](https://img.shields.io/badge/Aray%C3%BCz%20Modlar%C4%B1-Basic%20%7C%20Complex-8b5cf6.svg)](#h%C4%B1zl%C4%B1-ba%C5%9Flang%C4%B1%C3%A7--etkile%C5%9Fimli-mod)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/lisans-MIT-green.svg)](LICENSE)
 [![Languages: EN / TR](https://img.shields.io/badge/diller-EN%20%7C%20TR-blue.svg)](README.md)
-[![Tests: 76 passing](https://img.shields.io/badge/testler-76%20ge%C3%A7ti-brightgreen.svg)](#test-ve-geli%C5%9Ftirme)
+[![Tests: 215 passing](https://img.shields.io/badge/testler-215%20ge%C3%A7ti-brightgreen.svg)](#test-ve-geli%C5%9Ftirme)
 
 [English (README.md)](README.md) | **Türkçe**
 
@@ -17,6 +19,12 @@
 
 ## Temel Özellikler
 
+- **Çift Modlu Terminal Arayüzü (`--ui basic` / `--ui complex`) ve Canlı QC Denetçisi**:
+  - **Basic Mod**: Hızlı, sade tablo görünümü ve rehberli menü.
+  - **Complex Mod (`--ui complex`)**: Canlı etkileşimli TUI paneli:
+    - **Zero-Drift Blok Kromatogram**: 4 kanallı `DATA 9–12` pik izleri, baz çağrıları ve Phred kalite çubukları tek sütun hizasında (`←`/`→` ile kaydırma).
+    - **Etkileşimli 96-Kuyu Plaka Haritası (`A01–H12`)**: Pass/fail renk kodlaması ve **`w` tuşu ile kuyu yeniden atama / takas** (`.sanger_plate_map.json` olarak kalıcı kaydedilir, `reset`/`sıfırla` destekli).
+    - **Kısayollar**: `↑`/`↓` örnek seçimi, `←`/`→` kromatogram kaydırma, `d`/`v` Basic/Complex geçişi, `w` kuyu atama, `r` hızlı recall, `s` rapor kaydetme.
 - **Sanger (`.ab1`) ve FASTQ Kalite Kontrolü (`qc`)**: Dizi uzunluğu, Mean QV, Median QV, Q20%, Q30%, CRL20 (Q≥20 kesintisiz okuma uzunluğu), Clean Peak % ve belirsiz (`N`) baz sayılarını hesaplar; özelleştirilebilir eşiklerle IYI/KOTU (PASS/FAIL) `.txt` raporları üretir.
 - **Kromatogram Tabanlı Base Re-calling (`recall`)**: Düşük kaliteli kromatogramları kurtarmak için `DATA 9–12` izleri üzerinde faz takibi ve ikinci türev eğrilik skorlaması uygular; güncellenmiş `.ab1`, `.fasta`, `.fastq` ve özet dosyalarını `base_recall/` klasörüne yazar.
 - **Toplu Format Dönüşümü (`convert`)**: Tekli dosyalar veya tüm klasör için `.ab1` → `.fasta` (isteğe bağlı `--min-q` kalite kırpma ile), `.ab1` → `.fastq` ve `.fasta`/`.fas`/`.fa`/`.fna` → `.fastq` (ayarlanabilir `--default-q` Phred skoru ile) dönüşümü yapar.
@@ -30,6 +38,14 @@
   - **Yerel FASTA Arama**: 2-bit k-mer ön filtreleme + Smith-Waterman lokal hizalama
 - **Etkileşimli Klasör Gezgini ve Ayarlar**: Ana menüden çıkmadan klasörler arasında gezinin (`ls`/`dir`, `..`, `cd <yol>`, alt klasöre giriş `d1`/`d2`, `mkdir`, gizli dosyaları göster/gizle) ve dil, özel BLAST veritabanı ve BLAST e-posta ayarlarını yönetin.
 - **Tam Çift Dilli Deneyim (`tr` / `en`)**: Hem CLI arayüzü hem de üretilen tüm çıktı dosyaları (`.txt` QC raporları ve `.xlsx` Excel sayfaları) Türkçe ve İngilizce olarak desteklenir.
+- **Yeni Biyoinformatik İş Akışı Komutları**:
+  - `trace`: Terminal içi kalite renkli baz ve kromatogram önizlemesi (`--start`, `--width`).
+  - `pipeline`: Tek komutla uçtan uca hazır iş akışı (`--preset 16s|its|coi`, QC → recall → trim → assemble → report + `manifest.json`).
+  - `screen`: Dye-blob, karışık şablon (`MIXED_TEMPLATE`), vektör ve özel primer taraması.
+  - `deconvolve`: Heterozigot InDel (çift pik) çerçeve kayması dekonvolüsyonu.
+  - `plate`: SampleSheet (`.csv`/`.tsv`/`.xlsx`) ile dosya yeniden adlandırma (`rename`, dry-run / `--apply`) ve başarısız örnekler için re-sequence listesi (`reseq`).
+  - `export`: Otomatik yönlü multi-FASTA + `metadata.tsv`, BankIt/BOLD yükleme şablonu ve opsiyonel `mafft`/`muscle` MSA.
+  - `doctor` & `completion`: Sistem/Rust/önbellek tanılama (`--json`) ve kabuk tab tamamlama (`bash`/`zsh`/`fish`).
 
 ---
 
@@ -114,18 +130,21 @@ pip install --upgrade https://github.com/Bertan-Y/Sanger-cli/archive/refs/heads/
 Docker ile Linux ve macOS'ta (Apple Silicon dahil) çalışır:
 
 ```bash
-docker pull ghcr.io/bertan-y/sanger-cli:2.0.0
-docker run --rm -v "$PWD":/data ghcr.io/bertan-y/sanger-cli:2.0.0 --help
+docker pull ghcr.io/bertan-y/sanger-cli:3.0.0
+docker run --rm -v "$PWD":/data ghcr.io/bertan-y/sanger-cli:3.0.0 --help
 ```
 
 ## Hızlı Başlangıç — Etkileşimli Mod
 
-Alt komut vermeden çalıştırdığınızda (veya bir çalışma klasörü yolu verdiğinizde) rehberli etkileşimli menü açılır:
+Alt komut vermeden çalıştırdığınızda (veya bir çalışma klasörü yolu verdiğinizde) rehberli etkileşimli menü açılır; arayüz modunu `--ui` bayrağıyla doğrudan seçebilirsiniz:
 
 ```bash
+# Varsayılan rehberli menü (Basic mod)
 sanger-cli
-# veya doğrudan bir veri klasöründe açmak için:
-sanger-cli /veri/ornekler
+sanger-cli --ui basic
+
+# Doğrudan Complex TUI modunda başlat (canlı kromatogram + 96-kuyu plaka denetçisi)
+sanger-cli --ui complex /veri/ornekler
 ```
 
 ```text
@@ -238,7 +257,66 @@ sanger-cli variant -d ./samples -r ref.fasta --format vcf -o ./variants
 sanger-cli report -d ./samples -o sanger_report.html --max-traces 96
 ```
 
-### 8. Tek Komutla Çakışmasız Güncelleme (`update`)
+### 8. Terminal İçi Kromatogram Önizleme (`trace`)
+
+```bash
+# Kalite renkli bazları ve DATA 9-12 kromatogram piklerini terminalde görüntüle
+sanger-cli trace ornek_A01.ab1 --start 120 --width 30
+```
+
+### 9. Uçtan Uca Hazır İş Akışı (`pipeline`)
+
+```bash
+# Tek komutla 16S iş akışı (QC -> recall -> trim -> assemble -> report + manifest.json)
+sanger-cli pipeline -d ./ornekler --preset 16s -o ./sonuclar
+
+# Yerel BLAST veritabanı ve JSON özeti ile mantar ITS iş akışı
+sanger-cli pipeline -d ./ornekler --preset its --with-blast --db-path /veri/unite_its.fasta --json
+```
+
+### 10. Dye-Blob, Karışık Şablon, Vektör ve Primer Taraması (`screen`)
+
+```bash
+# Klasörü dye-blob, MIXED_TEMPLATE ve vektör/özel primer kalıntılarına karşı tara
+sanger-cli screen -d ./ornekler --primers ozel_primerler.fasta --vectors vektorler.fasta
+```
+
+### 11. Heterozigot InDel Dekonvolüsyonu (`deconvolve`)
+
+```bash
+# Heterozigot çerçeve kayması InDel'lerinden kaynaklanan çift pikleri iki alele ayır
+sanger-cli deconvolve ornek_het.ab1 -r referans.fasta --ratio 0.30
+```
+
+### 12. Plaka SampleSheet Yeniden Adlandırma & Re-sequence Listesi (`plate`)
+
+```bash
+# SampleSheet (.csv/.tsv/.xlsx) ile yeniden adlandırmayı önizle (dry-run)
+sanger-cli plate rename -d ./ornekler --sheet plaka_listesi.csv
+
+# Yeniden adlandırmayı uygula ve başarısız örnekler için re-sequence listesi üret
+sanger-cli plate rename -d ./ornekler --sheet plaka_listesi.csv --apply
+sanger-cli plate reseq -d ./ornekler -o resequence_list.xlsx
+```
+
+### 13. Multi-FASTA, BankIt/BOLD ve MSA Dışa Aktarımı (`export`)
+
+```bash
+# Geçen okumaları otomatik yönlendir, multi-FASTA + metadata.tsv + BankIt şablonu ve MSA üret
+sanger-cli export -d ./ornekler -o ./export_bundle -r referans.fasta --template bankit --msa
+```
+
+### 14. Sistem Tanılama & Kabuk Tamamlama (`doctor` / `completion`)
+
+```bash
+# Python, Rust çekirdeği (sanger-core), dış araçlar (blastn/mafft) ve önbellek sağlığını kontrol et
+sanger-cli doctor --json
+
+# Kabuk tab tamamlama betiği üret (bash, zsh veya fish)
+sanger-cli completion zsh > ~/.zsh/completions/_sanger-cli
+```
+
+### 15. Tek Komutla Çakışmasız Güncelleme (`update`)
 
 ```bash
 # GitHub üzerinde daha yeni bir sürüm olup olmadığını kontrol et
