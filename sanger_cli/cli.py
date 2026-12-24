@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
 from ._backend import get_backend_name
+from .agent_io import EXIT_USAGE, command_line_str, emit_json, make_envelope, make_error
 from .ab1_io import (
     FASTA_EXTENSIONS,
     ab1_to_fasta,
@@ -58,7 +59,7 @@ from .qc import (
     format_qc_report,
     write_qc_reports,
 )
-from .recall import RecallParams, recall_ab1
+from .recall import RecallParams, batch_recall_ab1, recall_ab1
 from .screen import DEFAULT_VECTOR_SEEDS, load_primers_fasta, screen_file, trim_custom_primers
 from .spinner import DnaSpinner
 from .assemble import assemble_pair, batch_assemble, pair_reads
@@ -85,6 +86,7 @@ from .ui import (
     run_qc_inspector,
     toggle_ui_mode,
 )
+from .ui.trace_view import TracePreviewData
 from .updater import run_self_update
 
 
@@ -1792,6 +1794,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lang", choices=["tr", "en"], default=None, help=t("cli.arg.lang_help"))
     parser.add_argument("--ui", choices=["basic", "complex"], default=None, help=t("cli.arg.ui_help"))
     parser.add_argument(
+        "--no-input",
+        action="store_true",
+        default=False,
+        help="Disable interactive menus and prompts (non-interactive mode)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit structured JSON output (Envelope v1) when supported",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {__version__} [{get_backend_name()}]",
@@ -2327,19 +2341,31 @@ def _cmd_recall(args: argparse.Namespace) -> int:
     )
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
 
+    def _print_recall_result(src: Path, res) -> None:
+        print(
+            f"[+] {src.name}: {res.original_len} bp -> {res.recalled_len} bp "
+            f"(+{res.rescued_len} baz, spacing={res.estimated_spacing})"
+        )
+        print(f"    -> {res.recalled_ab1}")
+        print(f"    -> {res.recalled_fasta}")
+        print(f"    -> {res.recalled_fastq}")
+        if res.rescued_fasta:
+            print(f"    -> {res.rescued_fasta}")
+
     errors = 0
+    if len(resolved) > 1:
+        try:
+            batch_results = batch_recall_ab1(resolved, params=params, out_dir=out_dir)
+            for src, res in zip(resolved, batch_results):
+                _print_recall_result(src, res)
+            return 0
+        except Exception:
+            pass
+
     for src in resolved:
         try:
             res = recall_ab1(src, params=params, out_dir=out_dir)
-            print(
-                f"[+] {src.name}: {res.original_len} bp -> {res.recalled_len} bp "
-                f"(+{res.rescued_len} baz, spacing={res.estimated_spacing})"
-            )
-            print(f"    -> {res.recalled_ab1}")
-            print(f"    -> {res.recalled_fasta}")
-            print(f"    -> {res.recalled_fastq}")
-            if res.rescued_fasta:
-                print(f"    -> {res.rescued_fasta}")
+            _print_recall_result(src, res)
         except Exception as exc:
             print(f"[!] {src.name} hata: {exc}", file=sys.stderr)
             errors += 1
@@ -2629,8 +2655,21 @@ def _cmd_trace(args: argparse.Namespace) -> int:
     if not cand.is_file():
         print(f"[!] Dosya bulunamadı: {args.file}", file=sys.stderr)
         return 1
-    sample_qc = evaluate_sample(cand)
-    td = load_sample_trace_data(sample_qc)
+    if cand.suffix.lower() == ".ab1":
+        rec = read_ab1(cand)
+        channels = ("A", "T", "G", "C")
+        traces = rec.traces if rec.traces and all(ch in rec.traces for ch in channels) else None
+        td: Optional[TracePreviewData] = TracePreviewData(
+            filename=cand.name,
+            sequence=rec.sequence.upper(),
+            qualities=[int(q) for q in rec.qualities],
+            peak_locations=[int(p) for p in rec.peak_locations],
+            traces={ch: list(traces[ch]) for ch in channels} if traces else None,
+            is_ab1=True,
+        )
+    else:
+        sample_qc = evaluate_sample(cand)
+        td = load_sample_trace_data(sample_qc)
     start_idx = (args.start - 1) if args.start is not None and args.start > 0 else None
     if get_ui_mode() == "complex":
         print("\n".join(render_complex_chromatogram(td, start_idx=start_idx, window_bases=args.width, width=72)))
@@ -2861,7 +2900,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--lang", choices=["tr", "en"], default=None)
     pre_parser.add_argument("--ui", choices=["basic", "complex"], default=None)
+    pre_parser.add_argument("--no-input", action="store_true", default=False)
     pre_args, remaining_argv = pre_parser.parse_known_args(raw_argv)
+    want_json = "--json" in raw_argv
     init_lang(cli_lang=pre_args.lang)
     init_ui_mode(cli_mode=pre_args.ui)
 
@@ -2965,5 +3006,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(f"[+] Excel kaydedildi: {path}")
         return 0
+
+    if pre_args.no_input or not sys.stdin.isatty():
+        msg = (
+            "Interactive mode requires a TTY. "
+            "Use an explicit subcommand (e.g. 'qc', 'pipeline', 'recall', 'doctor') or remove --no-input."
+        )
+        if want_json:
+            err = make_error(
+                "INTERACTIVE_REQUIRES_TTY",
+                msg,
+                suggested_fix="Run with an explicit subcommand such as 'sanger-cli qc <dir> --json' or 'sanger-cli doctor --json'.",
+            )
+            emit_json(
+                make_envelope(
+                    "interactive",
+                    ok=False,
+                    exit_code=EXIT_USAGE,
+                    errors=[err],
+                    suggested_next_commands=["sanger-cli --help", "sanger-cli doctor --json"],
+                    command_executed=command_line_str(raw_argv),
+                )
+            )
+        else:
+            print(f"[!] INTERACTIVE_REQUIRES_TTY: {msg}", file=sys.stderr)
+        return EXIT_USAGE
 
     return run_interactive(work_dir)

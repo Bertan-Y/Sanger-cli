@@ -265,13 +265,15 @@ def test_tui_variant_option_9(
     assert (tmp_path / "variants" / "sampleB_variants.vcf").is_file()
     assert (tmp_path / "variants" / "variants_report.xlsx").is_file()
 
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
+    out = captured.out
+    combined = captured.out + captured.err
     if lang == "tr":
         assert "Varyant Çağırma (variant)" in out
-        assert "varyant çağrıldı" in out
+        assert "varyant çağrıldı" in combined
     else:
         assert "Variant Calling (variant)" in out
-        assert "variant(s) called" in out
+        assert "variant(s) called" in combined
 
 
 def test_cli_report_html_svg(tmp_path: Path) -> None:
