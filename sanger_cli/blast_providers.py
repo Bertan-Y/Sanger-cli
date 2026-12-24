@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import gzip
 import hashlib
@@ -134,12 +135,13 @@ def _cache_get(cache_key: str) -> Optional[List[BlastHit]]:
     if not db_path.exists():
         return None
     try:
-        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
-            _ensure_cache_table(conn)
-            row = conn.execute(
-                "SELECT hits_json FROM blast_cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
+            with conn:
+                _ensure_cache_table(conn)
+                row = conn.execute(
+                    "SELECT hits_json FROM blast_cache WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
         if not row:
             return None
         items = json.loads(row[0])
@@ -156,17 +158,18 @@ def _cache_put(cache_key: str, provider: str, database: str, hits: Sequence[Blas
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps([asdict(h) for h in hits], ensure_ascii=False)
-        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
-            _ensure_cache_table(conn)
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO blast_cache
-                    (cache_key, provider, database, hits_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (cache_key, provider, database, payload, time.time()),
-            )
-            conn.commit()
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
+            with conn:
+                _ensure_cache_table(conn)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO blast_cache
+                        (cache_key, provider, database, hits_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (cache_key, provider, database, payload, time.time()),
+                )
+                conn.commit()
     except Exception:
         pass
 
@@ -176,11 +179,12 @@ def clear_blast_cache() -> int:
     db_path = _get_blast_cache_path()
     if not db_path.exists():
         return 0
-    with sqlite3.connect(str(db_path), timeout=10.0) as conn:
-        _ensure_cache_table(conn)
-        cur = conn.execute("DELETE FROM blast_cache")
-        conn.commit()
-        return cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+    with contextlib.closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
+        with conn:
+            _ensure_cache_table(conn)
+            cur = conn.execute("DELETE FROM blast_cache")
+            conn.commit()
+            return cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
 
 
 @dataclass(frozen=True)
