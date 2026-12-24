@@ -146,6 +146,6 @@ def test_batch_conversions_rust_vs_python_parity(
     assert len(rust_fa) == len(py_fa) == 2
     assert len(rust_fq) == len(py_fq) == 2
     for r_p, p_p in zip(rust_fa, py_fa):
-        assert parse_fasta(r_p.read_text()) == parse_fasta(p_p.read_text())
+        assert parse_fasta(r_p.read_text(encoding="utf-8")) == parse_fasta(p_p.read_text(encoding="utf-8"))
     for r_p, p_p in zip(rust_fq, py_fq):
-        assert parse_fastq(r_p.read_text()) == parse_fastq(p_p.read_text())
+        assert parse_fastq(r_p.read_text(encoding="utf-8")) == parse_fastq(p_p.read_text(encoding="utf-8"))

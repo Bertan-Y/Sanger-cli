@@ -93,11 +93,14 @@ def _configure_windows_console() -> None:
     if sys.platform != "win32" and os.name != "nt":
         return
     for stream in (sys.stdout, sys.stderr):
-        if stream is not None and hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except (AttributeError, OSError, ValueError):
-                pass
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue
+        if type(stream).__module__.startswith("_pytest"):
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
     enable_windows_ansi()
 
 

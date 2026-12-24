@@ -61,6 +61,23 @@ def test_configure_windows_console_handles_streams_without_reconfigure(
     _configure_windows_console()
 
 
+def test_configure_windows_console_skips_pytest_capture_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from _pytest.capture import EncodedFile
+
+    buf = io.BytesIO()
+    stream = EncodedFile(buf, encoding="cp1252", errors="replace")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(sys, "stderr", stream)
+
+    _configure_windows_console()
+
+    assert stream.encoding == "cp1252"
+
+
 def test_get_config_path_uses_appdata_on_windows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

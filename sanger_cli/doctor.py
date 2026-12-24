@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import shutil
 import sqlite3
@@ -36,7 +37,7 @@ def collect_diagnostics() -> Dict[str, Any]:
     cache_entries = 0
     if cache_path.is_file():
         try:
-            with sqlite3.connect(str(cache_path), timeout=3.0) as conn:
+            with contextlib.closing(sqlite3.connect(str(cache_path), timeout=3.0)) as conn:
                 row = conn.execute("SELECT COUNT(*) FROM blast_cache").fetchone()
                 cache_entries = int(row[0]) if row else 0
         except Exception:

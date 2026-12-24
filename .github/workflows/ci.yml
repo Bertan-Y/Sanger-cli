@@ -68,9 +68,13 @@ jobs:
       - name: Run test suite (Rust backend)
         env:
           SANGER_CLI_BACKEND: rust
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: python -m pytest -v
 
       - name: Run test suite (Python fallback backend)
         env:
           SANGER_CLI_BACKEND: python
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: python -m pytest -v

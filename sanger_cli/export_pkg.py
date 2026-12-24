@@ -200,14 +200,28 @@ def export_multifasta_bundle(
         if mafft:
             msa_tool = "mafft"
             msa_out = dest / "aligned.fasta"
-            proc = subprocess.run([mafft, "--auto", str(fasta_path)], capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                [mafft, "--auto", str(fasta_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             if proc.returncode == 0 and proc.stdout.strip():
                 msa_out.write_text(proc.stdout, encoding="utf-8")
                 msa_path = msa_out
         elif muscle:
             msa_tool = "muscle"
             msa_out = dest / "aligned.fasta"
-            proc = subprocess.run([muscle, "-align", str(fasta_path), "-output", str(msa_out)], capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                [muscle, "-align", str(fasta_path), "-output", str(msa_out)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             if proc.returncode == 0 and msa_out.is_file():
                 msa_path = msa_out
         else:
