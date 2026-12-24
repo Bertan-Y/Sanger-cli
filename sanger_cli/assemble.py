@@ -392,6 +392,53 @@ def batch_assemble(
     pairs = pair_reads(files)
     results: List[Tuple[str, Path, Path, ConsensusResult]] = []
 
+    if not pairs:
+        return results
+
+    core = get_core_module()
+    if core is not None and hasattr(core, "batch_assemble_py"):
+        payload_pairs = []
+        for sample_base, fwd_p, rev_p in pairs:
+            _, fwd_seq, fwd_quals = _read_seq_and_quals(fwd_p)
+            _, rev_seq, rev_quals = _read_seq_and_quals(rev_p)
+            payload_pairs.append(
+                (
+                    sample_base,
+                    fwd_seq,
+                    [int(q) for q in fwd_quals],
+                    rev_seq,
+                    [int(q) for q in rev_quals],
+                )
+            )
+        rust_results = core.batch_assemble_py(
+            payload_pairs,
+            int(min_overlap),
+            float(min_identity),
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for item in rust_results:
+            if not item.get("ok"):
+                raise ValueError(item.get("error", f"Assembly failed for {item.get('sample_name')}"))
+            sample_base = str(item["sample_name"])
+            res = ConsensusResult(
+                consensus_seq=str(item["consensus_seq"]),
+                consensus_quals=[int(q) for q in item["consensus_quals"]],
+                overlap_len=int(item["overlap_len"]),
+                identity_pct=float(item["identity_pct"]),
+                forward_len=int(item["forward_len"]),
+                reverse_len=int(item["reverse_len"]),
+                conflicts=int(item["conflicts"]),
+            )
+            fasta_path = target_dir / f"{sample_base}_consensus.fasta"
+            fastq_path = target_dir / f"{sample_base}_consensus.fastq"
+            fasta_path.write_text(format_fasta(sample_base, res.consensus_seq), encoding="utf-8")
+            fastq_path.write_text(
+                format_fastq(sample_base, res.consensus_seq, res.consensus_quals),
+                encoding="utf-8",
+            )
+            results.append((sample_base, fasta_path, fastq_path, res))
+        return results
+
     for sample_base, fwd_p, rev_p in pairs:
         res = assemble_pair(
             fwd_p,

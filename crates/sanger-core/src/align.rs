@@ -1,4 +1,6 @@
-//! Forward + reverse Sanger read overlap assembly and consensus calling.
+//! Forward + reverse Sanger read pairing and overlap consensus assembly.
+
+use rayon::prelude::*;
 
 /// Result of assembling a forward and reverse Sanger read pair.
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +304,30 @@ pub fn assemble_forward_reverse(
     })
 }
 
+/// Assemble multiple forward/reverse read pairs in parallel using `rayon`.
+///
+/// Each element in `pairs` is `(sample_name, fwd_seq, fwd_quals, rev_seq, rev_quals)`.
+pub fn batch_assemble_pairs(
+    pairs: &[(String, String, Vec<u8>, String, Vec<u8>)],
+    min_overlap: usize,
+    min_identity: f64,
+) -> Vec<(String, Result<ConsensusResult, String>)> {
+    pairs
+        .par_iter()
+        .map(|(name, fwd_seq, fwd_quals, rev_seq, rev_quals)| {
+            let res = assemble_forward_reverse(
+                fwd_seq,
+                fwd_quals,
+                rev_seq,
+                rev_quals,
+                min_overlap,
+                min_identity,
+            );
+            (name.clone(), res)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +415,24 @@ mod tests {
         let rq = vec![30u8; rev.len()];
         let err = assemble_forward_reverse(fwd, &fq, rev, &rq, 10, 0.90).unwrap_err();
         assert!(err.contains("identity") || err.contains("Overlap"));
+    }
+
+    #[test]
+    fn test_batch_assemble_pairs_parallel() {
+        let full = "ATGCGTACGTAGCTAGCTAGCATGCATGCATGCAATTGGCC";
+        let fwd = full[..30].to_string();
+        let rev = revcomp(&full[10..]);
+        let fq = vec![35u8; fwd.len()];
+        let rq = vec![40u8; rev.len()];
+        let pairs = vec![
+            ("S1".to_string(), fwd.clone(), fq.clone(), rev.clone(), rq.clone()),
+            ("S2".to_string(), "AAAA".to_string(), vec![30; 4], "GGGG".to_string(), vec![30; 4]),
+        ];
+        let results = batch_assemble_pairs(&pairs, 15, 0.75);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, "S1");
+        assert_eq!(results[0].1.as_ref().unwrap().consensus_seq, full);
+        assert_eq!(results[1].0, "S2");
+        assert!(results[1].1.is_err());
     }
 }

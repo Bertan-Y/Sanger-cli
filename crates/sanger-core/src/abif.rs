@@ -286,6 +286,119 @@ pub fn read_abif_full(path: &Path) -> Result<AbifRecord, String> {
     read_abif_full_bytes(&raw, path)
 }
 
+/// Windowed slice of an ABIF chromatogram for fast CLI/UI trace inspection.
+#[derive(Debug, Clone)]
+pub struct TraceSlice {
+    pub sample_id: String,
+    pub total_bases: usize,
+    pub start_base: usize,
+    pub end_base: usize,
+    pub bases: String,
+    pub qualities: Vec<u8>,
+    pub peak_locations: Vec<i32>,
+    pub trace_start: usize,
+    pub trace_end: usize,
+    pub traces: BTreeMap<String, Vec<i32>>,
+}
+
+/// Slice an ABIF byte buffer to `[start_base .. start_base + width]` with matching 4-channel traces.
+pub fn slice_abif_trace_bytes(
+    raw: &[u8],
+    path: &Path,
+    start_base: usize,
+    width: usize,
+) -> Result<TraceSlice, String> {
+    let rec = read_abif_full_bytes(raw, path)?;
+    let seq_bytes = rec.sequence.as_bytes();
+    let total_bases = seq_bytes.len();
+    let start = start_base.min(total_bases);
+    let end = start.saturating_add(width).min(total_bases);
+
+    let bases = String::from_utf8_lossy(&seq_bytes[start..end]).to_uppercase();
+    let qualities = if rec.qualities.len() >= end {
+        rec.qualities[start..end].to_vec()
+    } else if start < rec.qualities.len() {
+        rec.qualities[start..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let peak_locations = if rec.peak_locations.len() >= end {
+        rec.peak_locations[start..end].to_vec()
+    } else if start < rec.peak_locations.len() {
+        rec.peak_locations[start..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let trace_len = rec
+        .traces
+        .values()
+        .map(|v| v.len())
+        .min()
+        .unwrap_or(0);
+
+    let (trace_start, trace_end) = if trace_len > 0 && !peak_locations.is_empty() {
+        let mut min_p = i32::MAX;
+        let mut max_p = i32::MIN;
+        for &p in &peak_locations {
+            if p >= 0 {
+                if p < min_p {
+                    min_p = p;
+                }
+                if p > max_p {
+                    max_p = p;
+                }
+            }
+        }
+        if min_p <= max_p {
+            let pad = 12usize;
+            let ts = (min_p as usize).saturating_sub(pad).min(trace_len);
+            let te = (max_p as usize).saturating_add(pad + 1).min(trace_len);
+            (ts, te)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    let mut sliced_traces = BTreeMap::new();
+    for ch in ["A", "C", "G", "T"] {
+        if let Some(vals) = rec.traces.get(ch) {
+            if trace_end > trace_start && trace_end <= vals.len() {
+                sliced_traces.insert(ch.to_string(), vals[trace_start..trace_end].to_vec());
+            } else {
+                sliced_traces.insert(ch.to_string(), Vec::new());
+            }
+        } else {
+            sliced_traces.insert(ch.to_string(), Vec::new());
+        }
+    }
+
+    Ok(TraceSlice {
+        sample_id: rec.sample_id,
+        total_bases,
+        start_base: start,
+        end_base: end,
+        bases,
+        qualities,
+        peak_locations,
+        trace_start,
+        trace_end,
+        traces: sliced_traces,
+    })
+}
+
+/// Slice an `.ab1` file on disk to `[start_base .. start_base + width]`.
+pub fn slice_abif_trace(
+    path: &Path,
+    start_base: usize,
+    width: usize,
+) -> Result<TraceSlice, String> {
+    let raw = fs::read(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    slice_abif_trace_bytes(&raw, path, start_base, width)
+}
+
 fn parse_abif_bytes(raw: &[u8], path: &Path, full: bool) -> Result<AbifRecord, String> {
     let (version, entries) = parse_directory(raw)?;
 
@@ -682,5 +795,23 @@ mod tests {
     fn test_invalid_abif_rejected() {
         let err = parse_directory(b"NOTABIF").unwrap_err();
         assert!(err.contains("ABIF"));
+    }
+
+    #[test]
+    fn test_slice_abif_trace_bytes() {
+        let seq = "GATCGATCGATC";
+        let quals = vec![40, 38, 35, 30, 28, 25, 22, 20, 18, 15, 12, 10];
+        let raw = build_minimal_abif("SLICE_01", seq, &quals, "GATC", 11.5);
+        let sl = slice_abif_trace_bytes(&raw, Path::new("SLICE_01.ab1"), 2, 4).unwrap();
+        assert_eq!(sl.total_bases, 12);
+        assert_eq!(sl.start_base, 2);
+        assert_eq!(sl.end_base, 6);
+        assert_eq!(sl.bases, "TCGA");
+        assert_eq!(sl.qualities, vec![35, 30, 28, 25]);
+        assert_eq!(sl.peak_locations.len(), 4);
+        assert!(sl.traces.contains_key("A"));
+        assert!(sl.traces.contains_key("C"));
+        assert!(sl.traces.contains_key("G"));
+        assert!(sl.traces.contains_key("T"));
     }
 }

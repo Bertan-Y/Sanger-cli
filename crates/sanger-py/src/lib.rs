@@ -178,9 +178,58 @@ fn mott_trim_py(seq: &str, quals: Vec<u8>, cutoff: f64) -> (String, Vec<u8>) {
 
 /// Automatic Sanger barcode primer trimming on 5' and 3' ends.
 #[pyfunction]
-#[pyo3(signature = (seq, quals, max_mismatches=2))]
-fn trim_primers_py(seq: &str, quals: Vec<u8>, max_mismatches: usize) -> (String, Vec<u8>) {
-    sanger_core::trim::trim_primers(seq, &quals, None, max_mismatches)
+#[pyo3(signature = (seq, quals, max_mismatches=2, custom_primers=None))]
+fn trim_primers_py(
+    seq: &str,
+    quals: Vec<u8>,
+    max_mismatches: usize,
+    custom_primers: Option<Vec<(String, String)>>,
+) -> (String, Vec<u8>) {
+    match custom_primers {
+        Some(ref pairs) => {
+            let refs: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(n, p)| (n.as_str(), p.as_str()))
+                .collect();
+            sanger_core::trim::trim_primers(seq, &quals, Some(&refs), max_mismatches)
+        }
+        None => sanger_core::trim::trim_primers(seq, &quals, None, max_mismatches),
+    }
+}
+
+/// Slice a chromatogram window from an `.ab1` file (bases, QV, PLOC, 4-channel traces).
+#[pyfunction]
+#[pyo3(signature = (path, start_base=0, width=80))]
+fn slice_ab1_trace_py(
+    py: Python<'_>,
+    path: &str,
+    start_base: usize,
+    width: usize,
+) -> PyResult<PyObject> {
+    let p = PathBuf::from(path);
+    let sl = py
+        .allow_threads(|| sanger_core::abif::slice_abif_trace(&p, start_base, width))
+        .map_err(PyValueError::new_err)?;
+
+    let d = PyDict::new(py);
+    d.set_item("sample_id", sl.sample_id)?;
+    d.set_item("total_bases", sl.total_bases)?;
+    d.set_item("start_base", sl.start_base)?;
+    d.set_item("end_base", sl.end_base)?;
+    d.set_item("bases", sl.bases)?;
+    d.set_item(
+        "qualities",
+        sl.qualities.iter().map(|&q| q as i32).collect::<Vec<i32>>(),
+    )?;
+    d.set_item("peak_locations", sl.peak_locations)?;
+    d.set_item("trace_start", sl.trace_start)?;
+    d.set_item("trace_end", sl.trace_end)?;
+    let traces_dict = PyDict::new(py);
+    for (k, v) in sl.traces {
+        traces_dict.set_item(k, v)?;
+    }
+    d.set_item("traces", traces_dict)?;
+    Ok(d.into())
 }
 
 /// Compute CRL20 metric (exact 1:1 parity with Python).
@@ -561,6 +610,52 @@ fn assemble_pair_py(
     Ok(d.into())
 }
 
+/// Assemble multiple forward/reverse Sanger read pairs in parallel using `rayon`.
+///
+/// Each item in `pairs` is `(sample_name, fwd_seq, fwd_quals, rev_seq, rev_quals)`.
+#[pyfunction]
+#[pyo3(signature = (pairs, min_overlap=20, min_identity=0.75))]
+fn batch_assemble_py(
+    py: Python<'_>,
+    pairs: Vec<(String, String, Vec<u8>, String, Vec<u8>)>,
+    min_overlap: usize,
+    min_identity: f64,
+) -> PyResult<PyObject> {
+    let results = py.allow_threads(|| {
+        sanger_core::align::batch_assemble_pairs(&pairs, min_overlap, min_identity)
+    });
+
+    let out = PyList::empty(py);
+    for (sample_name, res) in results {
+        let d = PyDict::new(py);
+        d.set_item("sample_name", sample_name)?;
+        match res {
+            Ok(c) => {
+                d.set_item("ok", true)?;
+                d.set_item("consensus_seq", c.consensus_seq)?;
+                d.set_item(
+                    "consensus_quals",
+                    c.consensus_quals
+                        .iter()
+                        .map(|&q| q as i32)
+                        .collect::<Vec<i32>>(),
+                )?;
+                d.set_item("overlap_len", c.overlap_len)?;
+                d.set_item("identity_pct", c.identity_pct)?;
+                d.set_item("forward_len", c.forward_len)?;
+                d.set_item("reverse_len", c.reverse_len)?;
+                d.set_item("conflicts", c.conflicts)?;
+            }
+            Err(err) => {
+                d.set_item("ok", false)?;
+                d.set_item("error", err)?;
+            }
+        }
+        out.append(d)?;
+    }
+    Ok(out.into())
+}
+
 /// Call SNP/INS/DEL variants relative to a reference sequence.
 #[pyfunction]
 #[pyo3(signature = (ref_seq, query_seq, query_quals, p1am=None, p2am=None))]
@@ -614,6 +709,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(batch_ab1_to_fasta_py, m)?)?;
     m.add_function(wrap_pyfunction!(mott_trim_py, m)?)?;
     m.add_function(wrap_pyfunction!(trim_primers_py, m)?)?;
+    m.add_function(wrap_pyfunction!(slice_ab1_trace_py, m)?)?;
     m.add_function(wrap_pyfunction!(compute_crl20_py, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_files_qc_py, m)?)?;
     m.add_function(wrap_pyfunction!(recall_ab1_py, m)?)?;
@@ -621,6 +717,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(search_fasta_single_py, m)?)?;
     m.add_function(wrap_pyfunction!(search_fasta_batch_py, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_pair_py, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_assemble_py, m)?)?;
     m.add_function(wrap_pyfunction!(call_variants_py, m)?)?;
     Ok(())
 }

@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from . import __version__
+from ._backend import get_backend_name
 from .ab1_io import ab1_to_fasta, batch_ab1_to_fasta
 from .assemble import batch_assemble
 from .blast_excel import run_blast_batch
+from .provenance import collect_artifacts
 from .qc import QCThresholds, analyze_directory
 from .recall import RecallParams, batch_recall_ab1, recall_ab1
 from .report import generate_html_report
@@ -267,12 +269,20 @@ def run_pipeline(
     )
 
     manifest_path = dest_dir / "manifest.json"
+    artifact_candidates: List[Any] = [
+        blast_xlsx,
+        report_html,
+    ]
+    artifact_candidates.extend(trimmed_outputs)
+    manifest_artifacts = collect_artifacts(artifact_candidates)
     manifest_payload = {
         "sanger_cli_version": __version__,
+        "engine": get_backend_name(),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "preset": asdict(cfg),
         "thresholds": asdict(th),
         "summary": summary.to_dict(),
+        "artifacts": manifest_artifacts,
     }
     manifest_path.write_text(
         json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n",
