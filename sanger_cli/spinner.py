@@ -39,7 +39,7 @@ class DnaSpinner:
     ) -> None:
         self._message = message
         self._interval = max(0.01, float(interval))
-        self._stream: TextIO = stream if stream is not None else sys.stdout
+        self._stream: TextIO = stream if stream is not None else sys.stderr
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -47,6 +47,8 @@ class DnaSpinner:
         self._enabled = self._is_enabled()
 
     def _is_enabled(self) -> bool:
+        if os.environ.get("SANGER_CLI_JSON") == "1":
+            return False
         if os.environ.get("SANGER_CLI_SPINNER") == "1":
             return True
         isatty = getattr(self._stream, "isatty", None)

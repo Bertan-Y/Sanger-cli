@@ -102,6 +102,7 @@ def test_menu_option_4_is_blast_and_all_8_providers_localized(
     lang: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr("builtins.input", lambda _prompt="": "0")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     rc = cli_main(["--lang", lang, str(tmp_path)])
     assert rc == 0
     out = capsys.readouterr().out
@@ -141,6 +142,7 @@ def test_interactive_blast_lists_all_8_providers(
     # Menu: 4 (BLAST) -> 1 (All FASTA) -> 5 (UNITE) -> db_file -> n (save cfg) -> 10 (hits) -> out.xlsx -> n (save txt) -> 0 (Exit)
     answers = iter(["4", "1", "5", str(db_file), "n", "10", "unite_out.xlsx", "n", "0"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 
     rc = cli_main(["--lang", "en", str(tmp_path)])
     assert rc == 0
@@ -669,6 +671,7 @@ def test_menu_settings_language_switch_and_add_custom_db(
     monkeypatch.setattr("sanger_cli.blast_providers.shutil.which", lambda _b: None)
     blast_answers = iter(["4", "1", "9", "5", "custom_interactive.xlsx", "n", "0"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(blast_answers))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 
     rc = cli_main([str(tmp_path)])
     assert rc == 0
