@@ -45,10 +45,18 @@ def test_spinner_tty_renders_frames_update_write_line_and_clears(monkeypatch: py
     with DnaSpinner("Başlatılıyor...", interval=0.02, stream=tty) as sp:
         assert sp._thread is not None
         assert sp._thread.is_alive()
-        time.sleep(0.12)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if sum(1 for f in DNA_HELIX_FRAMES if f in tty.getvalue()) >= 2:
+                break
+            time.sleep(0.02)
         sp.update("Güncel durum")
         sp.write_line("[1/2] Örnek sorgulanıyor")
-        time.sleep(0.06)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if "Güncel durum" in tty.getvalue():
+                break
+            time.sleep(0.02)
 
     assert sp._thread is None
     out = tty.getvalue()

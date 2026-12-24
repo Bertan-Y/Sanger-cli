@@ -296,6 +296,24 @@ def create_synthetic_pair(target_dir: Path) -> Dict[str, Path]:
     return {"E12": e12_path, "B12": b12_path, "dir": target_dir}
 
 
+@pytest.fixture(autouse=True)
+def _isolate_global_cli_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Isolate global CLI config, language, and UI mode state per test."""
+    from sanger_cli import i18n
+    from sanger_cli.ui import config as ui_config
+
+    monkeypatch.setenv("SANGER_CLI_CONFIG_DIR", str(tmp_path / "_isolated_cfg"))
+    monkeypatch.delenv("SANGER_CLI_LANG", raising=False)
+    monkeypatch.delenv("SANGER_CLI_UI_MODE", raising=False)
+    i18n._current_lang = None
+    ui_config._current_ui_mode = None
+    try:
+        yield
+    finally:
+        i18n._current_lang = None
+        ui_config._current_ui_mode = None
+
+
 @pytest.fixture
 def ab1_copies(tmp_path: Path) -> Dict[str, Path]:
     """Provide deterministic synthetic high-quality (E12) and low-quality (B12) .ab1 files."""

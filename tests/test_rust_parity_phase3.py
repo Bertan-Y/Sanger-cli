@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from pathlib import Path
 from typing import Dict
@@ -239,4 +241,5 @@ def test_batch_recall_96_plate_rust_under_1s(
 
     assert len(results) == 96
     assert all(r.recalled_len > 500 for r in results)
-    assert elapsed < 1.0, f"96-plate Rust batch recall took {elapsed:.3f}s (>= 1.0s)"
+    limit = 5.0 if sys.platform == "win32" else (2.5 if os.environ.get("CI") else 1.0)
+    assert elapsed < limit, f"96-plate Rust batch recall took {elapsed:.3f}s (>= {limit:.1f}s)"

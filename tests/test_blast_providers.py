@@ -933,7 +933,7 @@ def test_blast_sequence_preserves_length_for_iupac_and_uracil(
 def test_batch_ab1_mott_and_primer_trimming_rust_python_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from conftest import write_synthetic_ab1
+    from tests.conftest import write_synthetic_ab1
     from sanger_cli import _backend, ab1_io
 
     core = _backend.get_core_module()

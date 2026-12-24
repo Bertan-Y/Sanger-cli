@@ -89,6 +89,9 @@ def test_resolve_target_dir_variants(tmp_path: Path, monkeypatch: pytest.MonkeyP
     fake_home = tmp_path / "fake_home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
 
     assert _resolve_target_dir(tmp_path, "~") == fake_home.resolve()
     assert _resolve_target_dir(nested, "..") == sub.resolve()

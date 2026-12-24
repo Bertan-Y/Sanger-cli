@@ -7,6 +7,8 @@ native/Rust extensions can be verified for 1:1 parity and speedup.
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from pathlib import Path
 from typing import Dict, List
@@ -223,23 +225,28 @@ def orig_len(rec) -> int:
 class TestPerformanceBaseline:
     """Non-skipping perf_counter benchmarks for single-file and batch workloads."""
 
+    @staticmethod
+    def _timing_multiplier() -> float:
+        return 3.0 if sys.platform == "win32" else (2.0 if os.environ.get("CI") else 1.0)
+
     def test_single_file_performance_baseline(
         self, ab1_copies: Dict[str, Path], tmp_path: Path
     ) -> None:
         """Measure single-file read_ab1, evaluate_sample, and recall_ab1 latencies."""
         e12 = ab1_copies["E12"]
+        mult = self._timing_multiplier()
 
         t0 = time.perf_counter()
         rec = read_ab1(e12)
         dt_read = time.perf_counter() - t0
         assert len(rec.sequence) == 700
-        assert dt_read < 0.5
+        assert dt_read < 0.5 * mult
 
         t0 = time.perf_counter()
         qc = evaluate_sample(e12)
         dt_qc = time.perf_counter() - t0
         assert qc.passed is True
-        assert dt_qc < 0.5
+        assert dt_qc < 0.5 * mult
 
         t0 = time.perf_counter()
         res_after = recall_ab1(
@@ -249,7 +256,7 @@ class TestPerformanceBaseline:
         )
         dt_recall_after = time.perf_counter() - t0
         assert res_after.recalled_len >= res_after.original_len
-        assert dt_recall_after < 2.0
+        assert dt_recall_after < 2.0 * mult
 
         t0 = time.perf_counter()
         res_full = recall_ab1(
@@ -259,10 +266,11 @@ class TestPerformanceBaseline:
         )
         dt_recall_full = time.perf_counter() - t0
         assert res_full.recalled_len > 0
-        assert dt_recall_full < 2.0
+        assert dt_recall_full < 2.0 * mult
 
     def test_batch_10_ab1_performance_baseline(self, tmp_path: Path) -> None:
         """Measure batch read_ab1, evaluate_sample, and recall_ab1 across 10 synthetic .ab1 files."""
+        mult = self._timing_multiplier()
         batch_dir = tmp_path / "batch10"
         files: List[Path] = [
             write_synthetic_ab1(
@@ -279,13 +287,13 @@ class TestPerformanceBaseline:
         records = [read_ab1(f) for f in files]
         dt_read_batch = time.perf_counter() - t0
         assert len(records) == 10
-        assert dt_read_batch < 2.0
+        assert dt_read_batch < 2.0 * mult
 
         t0 = time.perf_counter()
         qcs = [evaluate_sample(f) for f in files]
         dt_qc_batch = time.perf_counter() - t0
         assert all(q.passed for q in qcs)
-        assert dt_qc_batch < 2.0
+        assert dt_qc_batch < 2.0 * mult
 
         t0 = time.perf_counter()
         recalls = [
@@ -299,4 +307,4 @@ class TestPerformanceBaseline:
         dt_recall_batch = time.perf_counter() - t0
         assert len(recalls) == 10
         assert all(r.recalled_len >= r.original_len for r in recalls)
-        assert dt_recall_batch < 5.0
+        assert dt_recall_batch < 5.0 * mult
