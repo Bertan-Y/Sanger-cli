@@ -6,6 +6,8 @@ import hashlib
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
+from ._backend import get_core_module
+
 _CHUNK_SIZE = 65536  # 64 KiB
 
 _EXT_KIND_MAP: Dict[str, str] = {
@@ -65,7 +67,7 @@ def collect_artifacts(
     items: Iterable[Union[str, Path, Tuple[Union[str, Path], Optional[str]], None]],
 ) -> List[Dict[str, Any]]:
     """Collect provenance records for existing artifacts, skipping missing entries safely."""
-    records: List[Dict[str, Any]] = []
+    candidates: List[Tuple[Path, Optional[str]]] = []
     for item in items:
         if item is None:
             continue
@@ -78,6 +80,34 @@ def collect_artifacts(
         p = Path(raw_path)
         if not p.is_file():
             continue
+        candidates.append((p, kind))
+
+    if not candidates:
+        return []
+
+    records: List[Dict[str, Any]] = []
+    core = get_core_module()
+    if len(candidates) > 1 and core is not None and hasattr(core, "hash_files_parallel_py"):
+        str_paths = [str(p) for p, _ in candidates]
+        hash_results = core.hash_files_parallel_py(str_paths)
+        for (p, kind), (digest, err) in zip(candidates, hash_results):
+            if err is not None or digest is None:
+                continue
+            try:
+                size_bytes = int(p.stat().st_size)
+            except OSError:
+                continue
+            records.append(
+                {
+                    "path": str(p),
+                    "kind": kind if kind is not None else infer_artifact_kind(p),
+                    "bytes": size_bytes,
+                    "sha256": str(digest),
+                }
+            )
+        return records
+
+    for p, kind in candidates:
         try:
             records.append(build_artifact_record(p, kind=kind))
         except OSError:

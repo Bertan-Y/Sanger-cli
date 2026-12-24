@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple, Union
 
+from ._backend import get_core_module
 from .ab1_io import AbifRecord, parse_fasta, parse_fastq, read_ab1
 
 _COMPLEMENT = str.maketrans(
@@ -151,6 +152,20 @@ def trim_custom_primers(
 
 def detect_dye_blobs(rec: AbifRecord, scan_bp: int = 60) -> List[Tuple[int, int, str]]:
     """Detect likely dye-blob artifacts in the first scan_bp bases of an AB1 read."""
+    core = get_core_module()
+    if core is not None and hasattr(core, "detect_dye_blobs_py"):
+        n_lim = min(scan_bp, len(rec.sequence), len(rec.qualities))
+        if n_lim < 5:
+            return []
+        quals = [int(q) for q in rec.qualities]
+        p1am = [int(v) for v in rec.p1am]
+        if len(p1am) < n_lim:
+            p1am = []
+        return [
+            (int(s), int(e), str(k))
+            for s, e, k in core.detect_dye_blobs_py(p1am, qualities=quals, scan_bp=n_lim)
+        ]
+
     n = min(scan_bp, len(rec.sequence), len(rec.qualities))
     if n < 5:
         return []
@@ -195,6 +210,16 @@ def detect_mixed_template(
     min_fraction: float = 0.15,
 ) -> Tuple[bool, float]:
     """Detect mixed-template signal using secondary/primary peak ratio (P2AM/P1AM)."""
+    core = get_core_module()
+    if core is not None and hasattr(core, "detect_mixed_template_py"):
+        is_mixed, frac = core.detect_mixed_template_py(
+            [int(v) for v in rec.p1am],
+            [int(v) for v in rec.p2am],
+            ratio_threshold=ratio_threshold,
+            min_fraction=min_fraction,
+        )
+        return bool(is_mixed), float(frac)
+
     n = min(len(rec.p1am), len(rec.p2am))
     if n == 0:
         return False, 0.0
@@ -222,6 +247,16 @@ def screen_vectors(
     max_mismatches: int = 2,
 ) -> List[Tuple[str, int, int]]:
     """Scan a sequence for vector/polylinker residue hits (forward and revcomp)."""
+    core = get_core_module()
+    if core is not None and hasattr(core, "screen_vectors_py"):
+        vec_list = [(str(name), str(vseq)) for name, vseq in vectors]
+        return [
+            (str(label), int(start), int(end))
+            for label, start, end in core.screen_vectors_py(
+                seq, vec_list, min_match=min_match, max_mismatches=max_mismatches
+            )
+        ]
+
     upper = seq.upper()
     hits: List[Tuple[str, int, int]] = []
     for name, vseq in vectors:

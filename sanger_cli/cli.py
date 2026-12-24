@@ -14,6 +14,7 @@ from . import __version__
 from ._backend import get_backend_name, get_core_module
 from .agent_io import (
     EXIT_ERROR,
+    EXIT_NOT_FOUND,
     EXIT_OK,
     EXIT_USAGE,
     command_line_str,
@@ -52,9 +53,11 @@ from .blast_providers import (
     save_email,
 )
 from .deconvolve import deconvolve_ab1
+from .describe import describe_cli, describe_presets, describe_providers, format_describe_text
 from .doctor import collect_diagnostics, format_diagnostics, generate_completion_script
 from .export_pkg import export_multifasta_bundle
 from .i18n import init_lang, prompt_language_selection, t
+from .inspect_cmd import format_inspect_text, inspect_path
 from .pipeline import PIPELINE_PRESETS, run_pipeline
 from .plate import apply_renames, export_resequence_list, load_samplesheet, plan_renames
 from .qc import (
@@ -1744,6 +1747,8 @@ _SUBCOMMANDS = frozenset(
         "export",
         "doctor",
         "completion",
+        "describe",
+        "inspect",
     }
 )
 
@@ -2255,7 +2260,39 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         help="Sistem tanı ve bağımlılık kontrolü",
         description="Rust çekirdeği, bağımlılıklar, dış araçlar ve önbellek sağlığını raporlar.",
     )
+    p_doc.add_argument(
+        "--check-network",
+        action="store_true",
+        help="NCBI QBLAST sunucusuna hızlı ağ erişim kontrolü yap (2 sn timeout)",
+    )
     p_doc.add_argument("--json", action="store_true", help="Sonucu JSON olarak yazdır")
+
+    # --- describe ---
+    p_desc = subparsers.add_parser(
+        "describe",
+        help="CLI şema ve öz-keşif çıktısı (ajan / LLM tool-calling uyumlu)",
+        description="Alt komut argümanlarını, JSON Schema tanımlarını, preset ve sağlayıcıları döndürür.",
+    )
+    p_desc.add_argument(
+        "target_command",
+        nargs="?",
+        default=None,
+        metavar="COMMAND",
+        help="İncelenecek tekil alt komut (boş ise tümü)",
+    )
+    p_desc.add_argument("--presets", action="store_true", help="Pipeline preset tanımlarını dahil et")
+    p_desc.add_argument("--providers", action="store_true", help="BLAST sağlayıcı listesini dahil et")
+    p_desc.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
+
+    # --- inspect ---
+    p_insp = subparsers.add_parser(
+        "inspect",
+        help="Klasör veya dosya için salt-okunur ön keşif",
+        description="Dizin içeriğini, F+R çiftlerini, hızlı QC özetini ve önerilen sonraki komutları raporlar.",
+    )
+    p_insp.add_argument("path", metavar="PATH", help="İncelenecek klasör veya dosya yolu")
+    p_insp.add_argument("--max-files", type=int, default=500, help="Taranacak azami dosya sayısı (varsayılan: 500)")
+    p_insp.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
 
     # --- completion ---
     p_comp = subparsers.add_parser(
@@ -3689,12 +3726,106 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    info = collect_diagnostics()
+    info = collect_diagnostics(check_network=bool(getattr(args, "check_network", False)))
     if args.json:
         print(json.dumps(info, indent=2, ensure_ascii=False))
     else:
         print(format_diagnostics(info))
     return 0
+
+
+def _cmd_describe(args: argparse.Namespace) -> int:
+    target = args.target_command
+    want_presets = bool(args.presets)
+    want_providers = bool(args.providers)
+    try:
+        cli_data = describe_cli(target) if (target is not None or (not want_presets and not want_providers)) else None
+        presets = describe_presets() if want_presets else None
+        providers = describe_providers() if want_providers else None
+    except KeyError as exc:
+        msg = str(exc).strip("'\"")
+        if args.json:
+            emit_json(
+                make_envelope(
+                    "describe",
+                    ok=False,
+                    exit_code=EXIT_USAGE,
+                    errors=[make_error("UNKNOWN_COMMAND", msg)],
+                )
+            )
+        else:
+            print(f"[!] {msg}", file=sys.stderr)
+        return EXIT_USAGE
+
+    payload_data: Dict[str, Any] = {}
+    if cli_data is not None:
+        payload_data["commands"] = cli_data["commands"]
+    if presets is not None:
+        payload_data["presets"] = presets
+    if providers is not None:
+        payload_data["providers"] = providers
+
+    summary: Dict[str, Any] = {}
+    if cli_data is not None:
+        summary["commands"] = len(cli_data["commands"])
+    if presets is not None:
+        summary["presets"] = len(presets)
+    if providers is not None:
+        summary["providers"] = len(providers)
+
+    if args.json:
+        emit_json(
+            make_envelope(
+                "describe",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary=summary,
+                data=payload_data,
+            )
+        )
+    else:
+        print(format_describe_text(cli_data=cli_data, presets=presets, providers=providers))
+    return EXIT_OK
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    try:
+        info = inspect_path(args.path, max_files=max(1, int(args.max_files)))
+    except FileNotFoundError as exc:
+        msg = str(exc)
+        if args.json:
+            emit_json(
+                make_envelope(
+                    "inspect",
+                    ok=False,
+                    exit_code=EXIT_NOT_FOUND,
+                    errors=[make_error("PATH_NOT_FOUND", msg)],
+                )
+            )
+        else:
+            print(f"[!] {msg}", file=sys.stderr)
+        return EXIT_NOT_FOUND
+
+    if args.json:
+        emit_json(
+            make_envelope(
+                "inspect",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary={
+                    "target": info["target"],
+                    **info["counts"],
+                    "qc_pass": info["qc_summary"]["pass"],
+                    "qc_fail": info["qc_summary"]["fail"],
+                },
+                data=info,
+                uncertainty_flags=info["uncertainty_flags"],
+                suggested_next_commands=info["suggested_next_commands"],
+            )
+        )
+    else:
+        print(format_inspect_text(info))
+    return EXIT_OK
 
 
 def _cmd_completion(args: argparse.Namespace) -> int:
@@ -3751,6 +3882,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_doctor(sub_args)
         if cmd == "completion":
             return _cmd_completion(sub_args)
+        if cmd == "describe":
+            return _cmd_describe(sub_args)
+        if cmd == "inspect":
+            return _cmd_inspect(sub_args)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
