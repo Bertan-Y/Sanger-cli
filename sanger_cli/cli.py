@@ -1150,6 +1150,7 @@ def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
             db_path=db_path,
             api_key=api_key,
             workers=effective_workers,
+            status_cb=spinner.update,
         )
     summary_text = _format_blast_summary(results, saved_path, f"{prov_label} ({db_key})", entrez)
     print("\n" + summary_text)

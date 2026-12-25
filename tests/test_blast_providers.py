@@ -1694,6 +1694,266 @@ def test_query_ebi_recovers_from_transient_500_on_run_status_and_result(
     assert sleeps == [3.0, 6.0, 12.0]
 
 
+def test_ncbi_submit_sends_megablast_and_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import _submit_qblast
+
+    monkeypatch.setattr("sanger_cli.blast_excel.time.sleep", lambda _s: None)
+    captured: Dict[str, Any] = {}
+
+    def _fake_post(_url: str, data: Dict[str, Any], **_kw: Any) -> _FakeResponse:
+        captured.update(data)
+        return _FakeResponse(text="RID = MEGA12345\nRTOE = 6\n")
+
+    monkeypatch.setattr("sanger_cli.blast_excel.requests.post", _fake_post)
+    rid, rtoe = _submit_qblast("ACGT" * 25, database="core_nt", hitlist_size=15)
+    assert rid == "MEGA12345"
+    assert rtoe == 6
+    assert captured["MEGABLAST"] == "on"
+    assert captured["TOOL"] == "sanger-cli"
+    assert captured["CMD"] == "Put"
+    assert captured["PROGRAM"] == "blastn"
+    assert captured["DATABASE"] == "core_nt"
+
+
+def test_ncbi_submit_surfaces_error_detail_when_rid_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import _submit_qblast
+
+    monkeypatch.setattr("sanger_cli.blast_excel.time.sleep", lambda _s: None)
+    error_body = (
+        "<html><body>\n"
+        "<p class=\"error\">Message ID#24 CPU usage limit was exceeded</p>\n"
+        "</body></html>"
+    )
+    monkeypatch.setattr(
+        "sanger_cli.blast_excel.requests.post",
+        lambda *_a, **_kw: _FakeResponse(text=error_body),
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _submit_qblast("ACGT" * 25)
+    msg = str(exc_info.value)
+    assert "NCBI QBLAST RID alınamadı" in msg
+    assert "Message ID#24 CPU usage limit was exceeded" in msg
+
+
+def test_ncbi_poll_two_step_searchinfo_then_xml_and_status_cb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import _poll_qblast
+
+    monkeypatch.setattr("sanger_cli.blast_excel.time.sleep", lambda _s: None)
+
+    expected_xml = '<?xml version="1.0"?><BlastOutput/>'
+    responses = iter(
+        [
+            _FakeResponse(text="QBlastInfoBegin\n\tStatus=WAITING\nQBlastInfoEnd\n"),
+            _FakeResponse(
+                text="QBlastInfoBegin\n\tStatus=READY\n\tThereAreHits=yes\nQBlastInfoEnd\n"
+            ),
+            _FakeResponse(text=expected_xml),
+        ]
+    )
+    calls: List[Dict[str, str]] = []
+
+    def _fake_get(_url: str, params: Dict[str, str], **_kw: Any) -> _FakeResponse:
+        calls.append(dict(params))
+        return next(responses)
+
+    monkeypatch.setattr("sanger_cli.blast_excel.requests.get", _fake_get)
+    statuses: List[str] = []
+
+    result = _poll_qblast(
+        "RID2STEP",
+        initial_wait=5,
+        poll_interval=5,
+        max_wait_seconds=60,
+        status_cb=statuses.append,
+    )
+
+    assert result == expected_xml
+    assert len(calls) == 3
+    assert calls[0]["CMD"] == "Get"
+    assert calls[0]["FORMAT_OBJECT"] == "SearchInfo"
+    assert calls[0]["RID"] == "RID2STEP"
+    assert calls[1]["CMD"] == "Get"
+    assert calls[1]["FORMAT_OBJECT"] == "SearchInfo"
+    assert calls[1]["RID"] == "RID2STEP"
+    assert calls[2]["CMD"] == "Get"
+    assert calls[2]["FORMAT_TYPE"] == "XML"
+    assert calls[2]["RID"] == "RID2STEP"
+    assert "FORMAT_OBJECT" not in calls[2]
+
+    assert any("WAITING" in s and "RID2STEP" in s for s in statuses)
+    assert any("READY" in s and "RID2STEP" in s for s in statuses)
+
+
+def test_ncbi_poll_no_hits_shortcut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import _poll_qblast
+
+    monkeypatch.setattr("sanger_cli.blast_excel.time.sleep", lambda _s: None)
+    calls: List[Dict[str, str]] = []
+
+    def _fake_get(_url: str, params: Dict[str, str], **_kw: Any) -> _FakeResponse:
+        calls.append(dict(params))
+        return _FakeResponse(
+            text="QBlastInfoBegin\n\tStatus=READY\n\tThereAreHits=no\nQBlastInfoEnd\n"
+        )
+
+    monkeypatch.setattr("sanger_cli.blast_excel.requests.get", _fake_get)
+    result = _poll_qblast("RIDNOHITS", initial_wait=5, poll_interval=5, max_wait_seconds=60)
+
+    assert result == '<?xml version="1.0"?><BlastOutput/>'
+    assert len(calls) == 1
+    assert calls[0]["FORMAT_OBJECT"] == "SearchInfo"
+    assert "FORMAT_TYPE" not in calls[0]
+
+
+def test_ncbi_poll_timeout_and_failed_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import _poll_qblast
+
+    monkeypatch.setattr("sanger_cli.blast_excel.time.sleep", lambda _s: None)
+
+    # Status=FAILED -> RuntimeError
+    monkeypatch.setattr(
+        "sanger_cli.blast_excel.requests.get",
+        lambda *_a, **_kw: _FakeResponse(text="Status=FAILED\n"),
+    )
+    with pytest.raises(RuntimeError, match="RIDFAIL"):
+        _poll_qblast("RIDFAIL", initial_wait=5, poll_interval=5, max_wait_seconds=30)
+
+    # Status=UNKNOWN -> RuntimeError
+    monkeypatch.setattr(
+        "sanger_cli.blast_excel.requests.get",
+        lambda *_a, **_kw: _FakeResponse(text="Status=UNKNOWN\n"),
+    )
+    with pytest.raises(RuntimeError, match="RIDUNK"):
+        _poll_qblast("RIDUNK", initial_wait=5, poll_interval=5, max_wait_seconds=30)
+
+    # Persistent Status=WAITING -> TimeoutError within max_wait_seconds
+    monkeypatch.setattr(
+        "sanger_cli.blast_excel.requests.get",
+        lambda *_a, **_kw: _FakeResponse(text="Status=WAITING\n"),
+    )
+    with pytest.raises(TimeoutError, match="RIDTO"):
+        _poll_qblast("RIDTO", initial_wait=5, poll_interval=5, max_wait_seconds=15)
+
+
+def test_compute_workers_ncbi_capped_at_4_on_high_core_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sanger_cli.blast_providers.os.cpu_count", lambda: 16)
+    assert compute_workers("ncbi", 10) == 4
+    assert compute_workers("ncbi", 10, workers=6) == 6
+
+
+def test_ncbi_congested_16s_falls_back_to_core_nt_with_merged_entrez(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import blast_sequence
+
+    submit_calls: List[Dict[str, Any]] = []
+    poll_calls: List[str] = []
+    statuses: List[str] = []
+
+    def _fake_submit(
+        sequence: str,
+        *,
+        database: str = "nt",
+        entrez_query: Any = None,
+        **kwargs: Any,
+    ) -> tuple[str, int]:
+        submit_calls.append(
+            {
+                "sequence": sequence,
+                "database": database,
+                "entrez_query": entrez_query,
+                **kwargs,
+            }
+        )
+        if database == "16S_ribosomal_rna":
+            return ("RID_SLOW", 18616)
+        if database == "core_nt":
+            return ("RID_FAST", 30)
+        raise AssertionError(f"Unexpected database: {database}")
+
+    def _fake_poll(rid: str, **_kwargs: Any) -> str:
+        poll_calls.append(rid)
+        return '<?xml version="1.0"?><BlastOutput/>'
+
+    monkeypatch.setattr("sanger_cli.blast_excel._submit_qblast", _fake_submit)
+    monkeypatch.setattr("sanger_cli.blast_excel._poll_qblast", _fake_poll)
+
+    hits = blast_sequence(
+        "ACGT" * 25,
+        database="16S_ribosomal_rna",
+        entrez_query="Escherichia[Organism]",
+        status_cb=statuses.append,
+    )
+
+    assert hits == []
+    assert len(submit_calls) == 2
+    assert submit_calls[0]["database"] == "16S_ribosomal_rna"
+    assert submit_calls[0]["entrez_query"] == "Escherichia[Organism]"
+    assert submit_calls[1]["database"] == "core_nt"
+    assert (
+        submit_calls[1]["entrez_query"]
+        == "(Escherichia[Organism]) AND ((Bacteria[Organism] OR Archaea[Organism]) AND 16S ribosomal RNA[Title])"
+    )
+    assert poll_calls == ["RID_FAST"]
+    assert any("core_nt" in s for s in statuses)
+    assert any("RID_FAST" in s for s in statuses)
+
+
+def test_ncbi_normal_rtoe_does_not_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sanger_cli.blast_excel import blast_sequence
+
+    submit_calls: List[Dict[str, Any]] = []
+    poll_calls: List[str] = []
+
+    def _fake_submit(
+        sequence: str,
+        *,
+        database: str = "nt",
+        entrez_query: Any = None,
+        **kwargs: Any,
+    ) -> tuple[str, int]:
+        submit_calls.append(
+            {
+                "sequence": sequence,
+                "database": database,
+                "entrez_query": entrez_query,
+                **kwargs,
+            }
+        )
+        assert database == "16S_ribosomal_rna"
+        return ("RID_OK", 30)
+
+    def _fake_poll(rid: str, **_kwargs: Any) -> str:
+        poll_calls.append(rid)
+        return '<?xml version="1.0"?><BlastOutput/>'
+
+    monkeypatch.setattr("sanger_cli.blast_excel._submit_qblast", _fake_submit)
+    monkeypatch.setattr("sanger_cli.blast_excel._poll_qblast", _fake_poll)
+
+    hits = blast_sequence("ACGT" * 25, database="16S_ribosomal_rna")
+
+    assert hits == []
+    assert len(submit_calls) == 1
+    assert submit_calls[0]["database"] == "16S_ribosomal_rna"
+    assert poll_calls == ["RID_OK"]
+
+
+
 
 
 
