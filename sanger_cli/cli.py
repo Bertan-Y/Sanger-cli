@@ -11,7 +11,18 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
-from ._backend import get_backend_name
+from ._backend import get_backend_name, get_core_module
+from .agent_io import (
+    EXIT_ERROR,
+    EXIT_NOT_FOUND,
+    EXIT_OK,
+    EXIT_USAGE,
+    command_line_str,
+    emit_json,
+    make_envelope,
+    make_error,
+)
+from .provenance import collect_artifacts
 from .ab1_io import (
     FASTA_EXTENSIONS,
     ab1_to_fasta,
@@ -42,9 +53,13 @@ from .blast_providers import (
     save_email,
 )
 from .deconvolve import deconvolve_ab1
+from .describe import describe_cli, describe_presets, describe_providers, format_describe_text
 from .doctor import collect_diagnostics, format_diagnostics, generate_completion_script
 from .export_pkg import export_multifasta_bundle
 from .i18n import init_lang, prompt_language_selection, t
+from .init_agent import VALID_TARGETS as INIT_AGENT_TARGETS, format_init_agent_text, init_agent_files
+from .inspect_cmd import format_inspect_text, inspect_path
+from .mcp_server import build_config_snippet, is_mcp_available, list_tools as list_mcp_tools, run_stdio_server
 from .pipeline import PIPELINE_PRESETS, run_pipeline
 from .plate import apply_renames, export_resequence_list, load_samplesheet, plan_renames
 from .qc import (
@@ -58,7 +73,7 @@ from .qc import (
     format_qc_report,
     write_qc_reports,
 )
-from .recall import RecallParams, recall_ab1
+from .recall import RecallParams, batch_recall_ab1, recall_ab1
 from .screen import DEFAULT_VECTOR_SEEDS, load_primers_fasta, screen_file, trim_custom_primers
 from .spinner import DnaSpinner
 from .assemble import assemble_pair, batch_assemble, pair_reads
@@ -85,6 +100,7 @@ from .ui import (
     run_qc_inspector,
     toggle_ui_mode,
 )
+from .ui.trace_view import TracePreviewData
 from .updater import run_self_update
 
 
@@ -1134,6 +1150,7 @@ def _menu_blast(work_dir: Path, th: Optional[QCThresholds] = None) -> None:
             db_path=db_path,
             api_key=api_key,
             workers=effective_workers,
+            status_cb=spinner.update,
         )
     summary_text = _format_blast_summary(results, saved_path, f"{prov_label} ({db_key})", entrez)
     print("\n" + summary_text)
@@ -1733,6 +1750,10 @@ _SUBCOMMANDS = frozenset(
         "export",
         "doctor",
         "completion",
+        "describe",
+        "inspect",
+        "mcp",
+        "init-agent",
     }
 )
 
@@ -1791,6 +1812,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--lang", choices=["tr", "en"], default=None, help=t("cli.arg.lang_help"))
     parser.add_argument("--ui", choices=["basic", "complex"], default=None, help=t("cli.arg.ui_help"))
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        default=False,
+        help="Disable interactive menus and prompts (non-interactive mode)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit structured JSON output (Envelope v1) when supported",
+    )
     parser.add_argument(
         "--version",
         action="version",
@@ -1954,6 +1987,8 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         help="Kanal başına kayan pencere taban çizgisi (baseline) çıkarma uygula",
     )
     p_recall.add_argument("-o", "--out-dir", default=None, metavar="OUT_DIR", help="Özel çıktı klasörü (varsayılan: base_recall/)")
+    p_recall.add_argument("--json", action="store_true", help="Sonuçları Envelope v1 JSON olarak yazdır")
+    p_recall.add_argument("--dry-run", action="store_true", help="Çıktı üretmeden yapılacak işlemi özetle")
 
     # --- convert ---
     p_conv = subparsers.add_parser(
@@ -1999,6 +2034,8 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         help="Özel primer FASTA dosyası (5'/3' uçlardan kırpma için)",
     )
     p_conv.add_argument("--default-q", type=int, default=40, metavar="N", help="fasta2fastq varsayılan Phred skoru (varsayılan: 40)")
+    p_conv.add_argument("--json", action="store_true", help="Sonuçları Envelope v1 JSON olarak yazdır")
+    p_conv.add_argument("--dry-run", action="store_true", help="Çıktı üretmeden yapılacak işlemi özetle")
 
     # --- blast ---
     p_blast = subparsers.add_parser(
@@ -2061,6 +2098,8 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         metavar="OUT_XLSX",
         help="Çıktı Excel dosyası (varsayılan: blast_sonuclari.xlsx)",
     )
+    p_blast.add_argument("--json", action="store_true", help="Sonuçları Envelope v1 JSON olarak yazdır")
+    p_blast.add_argument("--dry-run", action="store_true", help="BLAST/ağ çağrısı yapmadan özeti göster")
 
     # --- assemble ---
     p_asm = subparsers.add_parser(
@@ -2085,6 +2124,8 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     p_asm.add_argument("-o", "--out-dir", default=None, metavar="OUT_DIR", help="Çıktı klasörü (varsayılan: consensus/)")
     p_asm.add_argument("--min-overlap", type=int, default=20, metavar="N", help="Minimum örtüşme bp (varsayılan: 20)")
     p_asm.add_argument("--min-identity", type=float, default=0.75, metavar="F", help="Minimum benzerlik oranı (varsayılan: 0.75)")
+    p_asm.add_argument("--json", action="store_true", help="Sonuçları Envelope v1 JSON olarak yazdır")
+    p_asm.add_argument("--dry-run", action="store_true", help="Çıktı üretmeden yapılacak işlemi özetle")
 
     # --- variant ---
     p_var = subparsers.add_parser(
@@ -2114,6 +2155,8 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         metavar="START:END[:+|-]",
         help="Opsiyonel CDS aralığı (kodon/amino asit etkisi için, ör. 10:300:+)",
     )
+    p_var.add_argument("--json", action="store_true", help="Sonuçları Envelope v1 JSON olarak yazdır")
+    p_var.add_argument("--dry-run", action="store_true", help="Çıktı üretmeden yapılacak işlemi özetle")
 
     # --- report ---
     p_rep = subparsers.add_parser(
@@ -2136,6 +2179,8 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     p_rep.add_argument("-d", "--dir", default=".", metavar="DIR", help="Çalışma klasörü (varsayılan: .)")
     p_rep.add_argument("-o", "--out", default="sanger_report.html", metavar="OUT_HTML", help="Çıktı HTML dosyası (varsayılan: sanger_report.html)")
     p_rep.add_argument("--max-traces", type=int, default=96, metavar="N", help="Gömülecek maksimum kromatogram izi (varsayılan: 96)")
+    p_rep.add_argument("--json", action="store_true", help="Sonuçları Envelope v1 JSON olarak yazdır")
+    p_rep.add_argument("--dry-run", action="store_true", help="Çıktı üretmeden yapılacak işlemi özetle")
 
     # --- trace ---
     p_trace = subparsers.add_parser(
@@ -2146,6 +2191,7 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     p_trace.add_argument("file", metavar="FILE", help="Görüntülenecek .ab1 veya .fastq/.fq dosyası")
     p_trace.add_argument("--start", type=int, default=None, metavar="N", help="1-tabanlı başlangıç baz konumu")
     p_trace.add_argument("--width", type=int, default=24, metavar="N", help="Gösterilecek baz pencere genişliği (varsayılan: 24)")
+    p_trace.add_argument("--json", action="store_true", help="Pencere iz verisini Envelope v1 JSON olarak yazdır")
 
     # --- pipeline ---
     p_pipe = subparsers.add_parser(
@@ -2219,7 +2265,78 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
         help="Sistem tanı ve bağımlılık kontrolü",
         description="Rust çekirdeği, bağımlılıklar, dış araçlar ve önbellek sağlığını raporlar.",
     )
+    p_doc.add_argument(
+        "--check-network",
+        action="store_true",
+        help="NCBI QBLAST sunucusuna hızlı ağ erişim kontrolü yap (2 sn timeout)",
+    )
     p_doc.add_argument("--json", action="store_true", help="Sonucu JSON olarak yazdır")
+
+    # --- describe ---
+    p_desc = subparsers.add_parser(
+        "describe",
+        help="CLI şema ve öz-keşif çıktısı (ajan / LLM tool-calling uyumlu)",
+        description="Alt komut argümanlarını, JSON Schema tanımlarını, preset ve sağlayıcıları döndürür.",
+    )
+    p_desc.add_argument(
+        "target_command",
+        nargs="?",
+        default=None,
+        metavar="COMMAND",
+        help="İncelenecek tekil alt komut (boş ise tümü)",
+    )
+    p_desc.add_argument("--presets", action="store_true", help="Pipeline preset tanımlarını dahil et")
+    p_desc.add_argument("--providers", action="store_true", help="BLAST sağlayıcı listesini dahil et")
+    p_desc.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
+
+    # --- inspect ---
+    p_insp = subparsers.add_parser(
+        "inspect",
+        help="Klasör veya dosya için salt-okunur ön keşif",
+        description="Dizin içeriğini, F+R çiftlerini, hızlı QC özetini ve önerilen sonraki komutları raporlar.",
+    )
+    p_insp.add_argument("path", metavar="PATH", help="İncelenecek klasör veya dosya yolu")
+    p_insp.add_argument("--max-files", type=int, default=500, help="Taranacak azami dosya sayısı (varsayılan: 500)")
+    p_insp.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
+
+    # --- mcp ---
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        help="Yerleşik MCP (Model Context Protocol) sunucusunu başlat veya araç listesini göster",
+        description="sanger-cli araçlarını MCP stdio sunucusu olarak dışa aktarır.",
+    )
+    p_mcp.add_argument("--list-tools", action="store_true", help="Kayıtlı MCP araçlarını listele")
+    p_mcp.add_argument(
+        "--config-snippet",
+        action="store_true",
+        help="Claude Desktop / Antigravity / Cursor için mcpServers JSON örneğini yazdır",
+    )
+    p_mcp.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
+
+    # --- init-agent ---
+    p_init = subparsers.add_parser(
+        "init-agent",
+        help="AI/LLM ajan onboarding dosyalarını (AGENTS.md, SKILL.md, llms.txt, Cursor rule) üret",
+        description="Belirtilen hedef araç için ajan kılavuz ve güvenlik şablonlarını oluşturur.",
+    )
+    p_init.add_argument(
+        "--target",
+        choices=list(INIT_AGENT_TARGETS),
+        default="generic",
+        help="Hedef ajan formatı (varsayılan: generic)",
+    )
+    p_init.add_argument(
+        "--out-dir",
+        default=".",
+        metavar="PATH",
+        help="Dosyaların yazılacağı hedef klasör (varsayılan: .)",
+    )
+    p_init.add_argument(
+        "--force",
+        action="store_true",
+        help="Var olan dosyaların üzerine yaz",
+    )
+    p_init.add_argument("--json", action="store_true", help="Envelope v1 JSON olarak yazdır")
 
     # --- completion ---
     p_comp = subparsers.add_parser(
@@ -2247,6 +2364,7 @@ def build_subcommand_parsers() -> Dict[str, argparse.ArgumentParser]:
     p_upd.add_argument("--force", action="store_true", help=t("update.cli.force_help"))
     p_upd.add_argument("--pure-python", action="store_true", help=t("update.cli.pure_python_help"))
     p_upd.add_argument("--source", default=None, metavar="SOURCE", help=t("update.cli.source_help"))
+    p_upd.add_argument("--json", action="store_true", help="Sonuçları Envelope v1 JSON olarak yazdır")
 
     return dict(subparsers.choices)
 
@@ -2309,10 +2427,37 @@ def _cmd_qc(args: argparse.Namespace) -> int:
 
 
 def _cmd_recall(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     work_dir = Path.cwd().resolve()
     resolved = _resolve_input_files(args.files, work_dir)
     if resolved is None:
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "recall",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INPUT_ERROR", "Geçerli girdi dosyası bulunamadı.")],
+                )
+            )
         return 1
+
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+
+    if dry_run:
+        summary = {
+            "dry_run": True,
+            "input_count": len(resolved),
+            "mode": args.mode,
+            "out_dir": str(out_dir) if out_dir else str(work_dir / "base_recall"),
+        }
+        data = {"files": [str(p) for p in resolved], **summary}
+        if use_json:
+            emit_json(make_envelope("recall", ok=True, exit_code=EXIT_OK, summary=summary, data=data))
+        else:
+            print(f"[DRY-RUN] recall: {len(resolved)} dosya, mode={args.mode} -> {summary['out_dir']}")
+        return 0
 
     params = RecallParams(
         start_mode=args.mode,
@@ -2325,37 +2470,145 @@ def _cmd_recall(args: argparse.Namespace) -> int:
         smooth=bool(getattr(args, "smooth", False)),
         mixed_peak_ratio=float(getattr(args, "mixed_peak_ratio", 0.0)),
     )
-    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
 
-    errors = 0
+    def _print_recall_result(src: Path, res) -> None:
+        print(
+            f"[+] {src.name}: {res.original_len} bp -> {res.recalled_len} bp "
+            f"(+{res.rescued_len} baz, spacing={res.estimated_spacing})"
+        )
+        print(f"    -> {res.recalled_ab1}")
+        print(f"    -> {res.recalled_fasta}")
+        print(f"    -> {res.recalled_fastq}")
+        if res.rescued_fasta:
+            print(f"    -> {res.rescued_fasta}")
+
+    def _serialize_recall(src: Path, res) -> Dict[str, object]:
+        return {
+            "source_file": str(src),
+            "filename": src.name,
+            "original_len": int(res.original_len),
+            "recalled_len": int(res.recalled_len),
+            "rescued_len": int(res.rescued_len),
+            "estimated_spacing": float(res.estimated_spacing),
+            "mixed_peak_count": int(getattr(res, "mixed_peak_count", 0)),
+            "recalled_ab1": str(res.recalled_ab1) if res.recalled_ab1 else None,
+            "recalled_fasta": str(res.recalled_fasta) if res.recalled_fasta else None,
+            "recalled_fastq": str(res.recalled_fastq) if res.recalled_fastq else None,
+            "rescued_fasta": str(res.rescued_fasta) if res.rescued_fasta else None,
+        }
+
+    def _emit_recall_json(items: List[Tuple[Path, object]], err_list: List[Dict[str, object]]) -> int:
+        artifact_paths: List[object] = []
+        for _src, res in items:
+            artifact_paths.extend(
+                [res.recalled_ab1, res.recalled_fasta, res.recalled_fastq, res.rescued_fasta]
+            )
+        exit_code = EXIT_ERROR if err_list else EXIT_OK
+        emit_json(
+            make_envelope(
+                "recall",
+                ok=(not err_list),
+                exit_code=exit_code,
+                summary={
+                    "total": len(resolved),
+                    "succeeded": len(items),
+                    "failed": len(err_list),
+                    "rescued_bases_total": sum(int(r.rescued_len) for _s, r in items),
+                },
+                data=[_serialize_recall(s, r) for s, r in items],
+                artifacts=collect_artifacts(artifact_paths),
+                errors=err_list,
+            )
+        )
+        return exit_code
+
+    collected: List[Tuple[Path, object]] = []
+    err_list: List[Dict[str, object]] = []
+    if len(resolved) > 1:
+        try:
+            batch_results = batch_recall_ab1(resolved, params=params, out_dir=out_dir)
+            for src, res in zip(resolved, batch_results):
+                collected.append((src, res))
+                if not use_json:
+                    _print_recall_result(src, res)
+            if use_json:
+                return _emit_recall_json(collected, [])
+            return 0
+        except Exception:
+            collected.clear()
+
     for src in resolved:
         try:
             res = recall_ab1(src, params=params, out_dir=out_dir)
-            print(
-                f"[+] {src.name}: {res.original_len} bp -> {res.recalled_len} bp "
-                f"(+{res.rescued_len} baz, spacing={res.estimated_spacing})"
-            )
-            print(f"    -> {res.recalled_ab1}")
-            print(f"    -> {res.recalled_fasta}")
-            print(f"    -> {res.recalled_fastq}")
-            if res.rescued_fasta:
-                print(f"    -> {res.rescued_fasta}")
+            collected.append((src, res))
+            if not use_json:
+                _print_recall_result(src, res)
         except Exception as exc:
-            print(f"[!] {src.name} hata: {exc}", file=sys.stderr)
-            errors += 1
-    return 1 if errors else 0
+            if use_json:
+                err_list.append(make_error("RECALL_ERROR", f"{src.name}: {exc}"))
+            else:
+                print(f"[!] {src.name} hata: {exc}", file=sys.stderr)
+                err_list.append(make_error("RECALL_ERROR", f"{src.name}: {exc}"))
+    if use_json:
+        return _emit_recall_json(collected, err_list)
+    return 1 if err_list else 0
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     work_dir = Path(args.dir).expanduser().resolve()
     if not work_dir.is_dir():
-        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "convert",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INVALID_DIR", f"Geçerli bir klasör değil: {work_dir}")],
+                )
+            )
+        else:
+            print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
         return 1
 
     trim_method = getattr(args, "trim_method", "edge")
     do_trim_primers = bool(getattr(args, "trim_primers", False))
     primers_file = getattr(args, "primers", None)
     custom_primers = load_primers_fasta(primers_file) if primers_file else None
+
+    if dry_run:
+        if args.files:
+            resolved_preview = _resolve_input_files(args.files, work_dir)
+            if resolved_preview is None:
+                if use_json:
+                    emit_json(
+                        make_envelope(
+                            "convert",
+                            ok=False,
+                            exit_code=EXIT_ERROR,
+                            errors=[make_error("INPUT_ERROR", "Geçerli girdi dosyası bulunamadı.")],
+                        )
+                    )
+                return 1
+            in_count = len(resolved_preview)
+        else:
+            exts = {".ab1"} if args.action.startswith("ab12") else FASTA_EXTENSIONS
+            in_count = sum(1 for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() in exts)
+        dest_dir = work_dir / ("fasta" if args.action == "ab12fasta" else "fastq")
+        summary = {
+            "dry_run": True,
+            "action": args.action,
+            "input_count": in_count,
+            "output_dir": str(dest_dir),
+            "trim_method": trim_method,
+            "trim_primers": do_trim_primers,
+        }
+        if use_json:
+            emit_json(make_envelope("convert", ok=True, exit_code=EXIT_OK, summary=summary, data=summary))
+        else:
+            print(f"[DRY-RUN] convert {args.action}: {in_count} dosya -> {dest_dir}")
+        return 0
 
     def _apply_custom_primers(fasta_path: Path) -> None:
         if not custom_primers:
@@ -2370,6 +2623,15 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     if args.files:
         resolved = _resolve_input_files(args.files, work_dir)
         if resolved is None:
+            if use_json:
+                emit_json(
+                    make_envelope(
+                        "convert",
+                        ok=False,
+                        exit_code=EXIT_ERROR,
+                        errors=[make_error("INPUT_ERROR", "Geçerli girdi dosyası bulunamadı.")],
+                    )
+                )
             return 1
         outs: List[Path] = []
         for src in resolved:
@@ -2390,9 +2652,26 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 )
             else:
                 out = fasta_to_fastq(src, default_q=args.default_q)
-            print(f"[+] {src.name} -> {out}")
+            if not use_json:
+                print(f"[+] {src.name} -> {out}")
             outs.append(out)
-        print(f"[+] Toplam {len(outs)} dosya dönüştürüldü.")
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "convert",
+                    ok=True,
+                    exit_code=EXIT_OK,
+                    summary={
+                        "action": args.action,
+                        "input_count": len(resolved),
+                        "output_count": len(outs),
+                    },
+                    data={"outputs": [str(p) for p in outs]},
+                    artifacts=collect_artifacts(outs),
+                )
+            )
+        else:
+            print(f"[+] Toplam {len(outs)} dosya dönüştürüldü.")
         return 0
 
     if args.action == "ab12fasta":
@@ -2417,19 +2696,57 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         outs = batch_fasta_to_fastq(work_dir, default_q=args.default_q)
         dest_label = work_dir / "fastq"
 
-    print(f"[+] {len(outs)} dosya dönüştürüldü -> {dest_label}")
+    if use_json:
+        emit_json(
+            make_envelope(
+                "convert",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary={
+                    "action": args.action,
+                    "input_count": len(outs),
+                    "output_count": len(outs),
+                    "output_dir": str(dest_label),
+                },
+                data={"outputs": [str(p) for p in outs]},
+                artifacts=collect_artifacts(outs),
+            )
+        )
+    else:
+        print(f"[+] {len(outs)} dosya dönüştürüldü -> {dest_label}")
     return 0
 
 
 def _cmd_blast(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     work_dir = Path(args.dir).expanduser().resolve()
     if not work_dir.is_dir():
-        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "blast",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INVALID_DIR", f"Geçerli bir klasör değil: {work_dir}")],
+                )
+            )
+        else:
+            print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
         return 1
 
     if args.files:
         target_files = _resolve_input_files(args.files, work_dir)
         if target_files is None:
+            if use_json:
+                emit_json(
+                    make_envelope(
+                        "blast",
+                        ok=False,
+                        exit_code=EXIT_ERROR,
+                        errors=[make_error("INPUT_ERROR", "Geçerli girdi dosyası bulunamadı.")],
+                    )
+                )
             return 1
     else:
         ab1_files = sorted(p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ab1")
@@ -2437,44 +2754,231 @@ def _cmd_blast(args: argparse.Namespace) -> int:
 
     samples, qc_map = _extract_samples_and_qc(target_files, work_dir)
     if not samples:
-        print("[!] Sorgulanacak .ab1, .fastq veya .fasta dosyası bulunamadı.", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "blast",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("NO_SAMPLES", "Sorgulanacak .ab1, .fastq veya .fasta dosyası bulunamadı.")],
+                )
+            )
+        else:
+            print("[!] Sorgulanacak .ab1, .fastq veya .fasta dosyası bulunamadı.", file=sys.stderr)
         return 1
 
     out_candidate = Path(args.out_xlsx).expanduser()
     out_xlsx = out_candidate if out_candidate.is_absolute() else (work_dir / out_candidate)
 
-    _res, path = run_blast_batch(
+    if dry_run:
+        summary = {
+            "dry_run": True,
+            "sample_count": len(samples),
+            "provider": args.provider,
+            "database": args.db,
+            "db_path": args.db_path,
+            "hits": args.hits,
+            "out_xlsx": str(out_xlsx),
+        }
+        data = {"samples": [name for name, _seq in samples], **summary}
+        if use_json:
+            emit_json(make_envelope("blast", ok=True, exit_code=EXIT_OK, summary=summary, data=data))
+        else:
+            print(
+                f"[DRY-RUN] blast: {len(samples)} örnek, provider={args.provider}, "
+                f"db={args.db or '-'} -> {out_xlsx}"
+            )
+        return 0
+
+    progress_stream = sys.stderr if use_json else sys.stdout
+    res_list, path = run_blast_batch(
         samples,
         out_xlsx=out_xlsx,
         database=args.db,
         entrez_query=args.entrez,
         hitlist_size=args.hits,
-        progress_cb=lambda i, n, name: print(f"  [{i}/{n}] {name}"),
+        progress_cb=lambda i, n, name: print(f"  [{i}/{n}] {name}", file=progress_stream),
         qc_map=qc_map,
         provider=args.provider,
         db_path=args.db_path,
         api_key=args.api_key,
         workers=args.workers,
     )
+
+    if use_json:
+        global_flags: List[str] = []
+        serialized_samples: List[Dict[str, object]] = []
+        err_list: List[Dict[str, object]] = []
+        for sr in res_list:
+            s_flags: List[str] = []
+            if sr.error:
+                s_flags.append("SAMPLE_ERROR")
+                err_list.append(make_error("BLAST_SAMPLE_ERROR", f"{sr.sample_name}: {sr.error}"))
+            if not sr.hits:
+                s_flags.append("NO_HITS")
+            else:
+                top_id = float(sr.hits[0].identity_pct)
+                if top_id < 97.0:
+                    s_flags.append("LOW_IDENTITY_LT97")
+                if len(sr.hits) >= 2:
+                    h0, h1 = sr.hits[0], sr.hits[1]
+                    if h0.species != h1.species and abs(float(h0.identity_pct) - float(h1.identity_pct)) < 0.5:
+                        s_flags.append("AMBIGUOUS_TOP_HITS")
+            if sr.q20_pct is not None and float(sr.q20_pct) < 50.0:
+                s_flags.append("LOW_Q20")
+            if sr.taxonomic_warning:
+                s_flags.append("TAXONOMIC_WARNING")
+
+            for fl in s_flags:
+                if fl not in global_flags:
+                    global_flags.append(fl)
+
+            top_hits_payload = [
+                {
+                    "rank": int(h.rank),
+                    "accession": h.accession,
+                    "species": h.species,
+                    "strain": h.strain,
+                    "identity_pct": float(h.identity_pct),
+                    "query_cover_pct": float(h.query_cover_pct),
+                    "evalue": h.evalue,
+                    "bit_score": float(h.bit_score),
+                    "align_len": int(h.align_len),
+                    "mismatches": int(h.mismatches),
+                    "gaps": int(h.gaps),
+                    "hit_def": h.hit_def,
+                }
+                for h in sr.hits
+            ]
+            serialized_samples.append(
+                {
+                    "sample_name": sr.sample_name,
+                    "seq_length": int(sr.seq_length),
+                    "mean_qv": sr.mean_qv,
+                    "q20_pct": sr.q20_pct,
+                    "crl20": sr.crl20,
+                    "clean_peak_pct": sr.clean_peak_pct,
+                    "qc_status": sr.qc_status,
+                    "taxonomic_warning": sr.taxonomic_warning,
+                    "error": sr.error,
+                    "uncertainty_flags": s_flags,
+                    "top_hits": top_hits_payload,
+                }
+            )
+        emit_json(
+            make_envelope(
+                "blast",
+                ok=(not err_list),
+                exit_code=EXIT_ERROR if err_list else EXIT_OK,
+                summary={
+                    "sample_count": len(res_list),
+                    "provider": args.provider,
+                    "database": args.db,
+                    "with_hits": sum(1 for sr in res_list if sr.hits),
+                    "no_hits": sum(1 for sr in res_list if not sr.hits),
+                    "errors": len(err_list),
+                    "out_xlsx": str(path),
+                },
+                data={"samples": serialized_samples},
+                uncertainty_flags=global_flags,
+                artifacts=collect_artifacts([path]),
+                errors=err_list,
+            )
+        )
+        return EXIT_ERROR if err_list else EXIT_OK
+
     print(f"[+] Excel kaydedildi: {path}")
     return 0
 
 
 def _cmd_assemble(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     work_dir = Path(args.dir).expanduser().resolve()
     if not work_dir.is_dir():
-        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "assemble",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INVALID_DIR", f"Geçerli bir klasör değil: {work_dir}")],
+                )
+            )
+        else:
+            print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
         return 1
 
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+
+    if dry_run:
+        target_out = out_dir if out_dir is not None else (work_dir / "consensus")
+        if args.files:
+            resolved_p = _resolve_input_files(args.files, work_dir)
+            if resolved_p is None:
+                if use_json:
+                    emit_json(
+                        make_envelope(
+                            "assemble",
+                            ok=False,
+                            exit_code=EXIT_ERROR,
+                            errors=[make_error("INPUT_ERROR", "Geçerli girdi dosyası bulunamadı.")],
+                        )
+                    )
+                return 1
+            paired_p = pair_reads(resolved_p)
+        else:
+            from .assemble import SUPPORTED_READ_EXTS
+            cand_files = sorted(
+                p
+                for p in work_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in SUPPORTED_READ_EXTS and "_consensus." not in p.name
+            )
+            paired_p = pair_reads(cand_files)
+        flags = ["NO_FR_PAIRS_FOUND"] if not paired_p else []
+        summary = {
+            "dry_run": True,
+            "pair_count": len(paired_p),
+            "out_dir": str(target_out),
+            "min_overlap": args.min_overlap,
+            "min_identity": args.min_identity,
+        }
+        data = {
+            "pairs": [{"sample_name": b, "fwd": str(f), "rev": str(r)} for b, f, r in paired_p],
+            **summary,
+        }
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "assemble",
+                    ok=True,
+                    exit_code=EXIT_OK,
+                    summary=summary,
+                    data=data,
+                    uncertainty_flags=flags,
+                )
+            )
+        else:
+            print(f"[DRY-RUN] assemble: {len(paired_p)} çift -> {target_out}")
+        return 0
 
     try:
         if args.files:
             resolved = _resolve_input_files(args.files, work_dir)
             if resolved is None:
+                if use_json:
+                    emit_json(
+                        make_envelope(
+                            "assemble",
+                            ok=False,
+                            exit_code=EXIT_ERROR,
+                            errors=[make_error("INPUT_ERROR", "Geçerli girdi dosyası bulunamadı.")],
+                        )
+                    )
                 return 1
             if len(resolved) == 2:
                 paired = pair_reads(resolved)
+                sample_base = paired[0][0] if paired else f"{resolved[0].stem}_{resolved[1].stem}"
                 fwd_p, rev_p = (paired[0][1], paired[0][2]) if paired else (resolved[0], resolved[1])
                 target_out = out_dir if out_dir is not None else (work_dir / "consensus")
                 res = assemble_pair(
@@ -2483,11 +2987,38 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                     out_dir=target_out,
                     min_overlap=args.min_overlap,
                     min_identity=args.min_identity,
+                    sample_name=sample_base,
                 )
-                print(
-                    f"[+] {fwd_p.name} + {rev_p.name} -> {len(res.consensus_seq)} bp "
-                    f"(overlap={res.overlap_len}, identity={res.identity_pct:.1f}%) -> {target_out}"
-                )
+                fasta_p = target_out / f"{sample_base}_consensus.fasta"
+                fastq_p = target_out / f"{sample_base}_consensus.fastq"
+                if use_json:
+                    emit_json(
+                        make_envelope(
+                            "assemble",
+                            ok=True,
+                            exit_code=EXIT_OK,
+                            summary={"pair_count": 1, "out_dir": str(target_out)},
+                            data={
+                                "pairs": [
+                                    {
+                                        "sample_name": sample_base,
+                                        "overlap_len": int(res.overlap_len),
+                                        "identity_pct": float(res.identity_pct),
+                                        "consensus_len": len(res.consensus_seq),
+                                        "conflicts": int(res.conflicts),
+                                        "fasta": str(fasta_p),
+                                        "fastq": str(fastq_p),
+                                    }
+                                ]
+                            },
+                            artifacts=collect_artifacts([fasta_p, fastq_p]),
+                        )
+                    )
+                else:
+                    print(
+                        f"[+] {fwd_p.name} + {rev_p.name} -> {len(res.consensus_seq)} bp "
+                        f"(overlap={res.overlap_len}, identity={res.identity_pct:.1f}%) -> {target_out}"
+                    )
                 return 0
 
             results = batch_assemble(
@@ -2504,11 +3035,61 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                 min_identity=args.min_identity,
             )
     except Exception as exc:
-        print(f"[!] Birleştirme hatası: {exc}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "assemble",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("ASSEMBLE_ERROR", str(exc))],
+                )
+            )
+        else:
+            print(f"[!] Birleştirme hatası: {exc}", file=sys.stderr)
         return 1
 
     if not results:
-        print("[i] Eşleşen F+R okuma çifti bulunamadı.")
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "assemble",
+                    ok=True,
+                    exit_code=EXIT_OK,
+                    summary={"pair_count": 0},
+                    data={"pairs": []},
+                    uncertainty_flags=["NO_FR_PAIRS_FOUND"],
+                )
+            )
+        else:
+            print("[i] Eşleşen F+R okuma çifti bulunamadı.")
+        return 0
+
+    if use_json:
+        artifact_paths: List[Path] = []
+        pairs_payload = []
+        for sample_base, fasta_p, fastq_p, res in results:
+            artifact_paths.extend([fasta_p, fastq_p])
+            pairs_payload.append(
+                {
+                    "sample_name": sample_base,
+                    "overlap_len": int(res.overlap_len),
+                    "identity_pct": float(res.identity_pct),
+                    "consensus_len": len(res.consensus_seq),
+                    "conflicts": int(res.conflicts),
+                    "fasta": str(fasta_p),
+                    "fastq": str(fastq_p),
+                }
+            )
+        emit_json(
+            make_envelope(
+                "assemble",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary={"pair_count": len(results)},
+                data={"pairs": pairs_payload},
+                artifacts=collect_artifacts(artifact_paths),
+            )
+        )
         return 0
 
     for sample_base, fasta_p, _fastq_p, res in results:
@@ -2520,27 +3101,74 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
 
 
 def _cmd_variant(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     work_dir = Path(args.dir).expanduser().resolve()
     if not work_dir.is_dir():
-        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "variant",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INVALID_DIR", f"Geçerli bir klasör değil: {work_dir}")],
+                )
+            )
+        else:
+            print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
         return 1
 
     ref_cand = Path(args.ref).expanduser()
     if not ref_cand.is_file():
         ref_cand = work_dir / args.ref
     if not ref_cand.is_file():
-        print(f"[!] Referans FASTA bulunamadı: {args.ref}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "variant",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("REF_NOT_FOUND", f"Referans FASTA bulunamadı: {args.ref}")],
+                )
+            )
+        else:
+            print(f"[!] Referans FASTA bulunamadı: {args.ref}", file=sys.stderr)
         return 1
 
     resolved = _resolve_input_files(args.files, work_dir)
     if resolved is None:
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "variant",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INPUT_ERROR", "Geçerli girdi dosyası bulunamadı.")],
+                )
+            )
         return 1
 
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else (work_dir / "variants")
-    out_dir.mkdir(parents=True, exist_ok=True)
     fmt = args.format
-
     cds_spec = getattr(args, "cds", None)
+
+    if dry_run:
+        summary = {
+            "dry_run": True,
+            "sample_count": len(resolved),
+            "ref": str(ref_cand),
+            "out_dir": str(out_dir),
+            "format": fmt,
+            "cds": cds_spec,
+        }
+        data = {"files": [str(p) for p in resolved], **summary}
+        if use_json:
+            emit_json(make_envelope("variant", ok=True, exit_code=EXIT_OK, summary=summary, data=data))
+        else:
+            print(f"[DRY-RUN] variant: {len(resolved)} örnek, ref={ref_cand.name}, fmt={fmt} -> {out_dir}")
+        return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     ref_seq_for_cds = ""
     cds_parsed: Optional[Tuple[int, int, str]] = None
     if cds_spec:
@@ -2549,11 +3177,23 @@ def _cmd_variant(args: argparse.Namespace) -> int:
             ref_recs = parse_fasta(ref_cand.read_text(encoding="utf-8", errors="replace"))
             ref_seq_for_cds = ref_recs[0][2] if ref_recs else ""
         except Exception as exc:
-            print(f"[!] Geçersiz --cds değeri: {exc}", file=sys.stderr)
+            if use_json:
+                emit_json(
+                    make_envelope(
+                        "variant",
+                        ok=False,
+                        exit_code=EXIT_ERROR,
+                        errors=[make_error("INVALID_CDS", f"Geçersiz --cds değeri: {exc}")],
+                    )
+                )
+            else:
+                print(f"[!] Geçersiz --cds değeri: {exc}", file=sys.stderr)
             return 1
 
     variants_by_sample: Dict[str, List[VariantCall]] = {}
-    errors = 0
+    all_variants_payload: List[Dict[str, object]] = []
+    artifact_paths: List[Path] = []
+    err_list: List[Dict[str, object]] = []
     for src in resolved:
         try:
             calls = call_variants_from_file(src, ref_cand)
@@ -2568,38 +3208,124 @@ def _cmd_variant(args: argparse.Namespace) -> int:
                 outputs.append(
                     export_variants_vcf(calls, out_dir / f"{sample_name}_variants.vcf", sample_name=sample_name)
                 )
-            print(f"[+] {sample_name}: {len(calls)} varyant -> {', '.join(str(p) for p in outputs) or out_dir}")
+            artifact_paths.extend(outputs)
+            if not use_json:
+                print(f"[+] {sample_name}: {len(calls)} varyant -> {', '.join(str(p) for p in outputs) or out_dir}")
+
+            ann_by_idx: Dict[int, object] = {}
             if cds_parsed and ref_seq_for_cds:
                 ann_list = annotate_cds_variants(calls, ref_seq_for_cds, *cds_parsed)
-                for av in ann_list:
-                    print(f"    CDS pos={av.variant.pos} {av.effect} {av.hgvs_c} {av.hgvs_p}")
+                for idx_v, av in enumerate(ann_list):
+                    ann_by_idx[idx_v] = av
+                    if not use_json:
+                        print(f"    CDS pos={av.variant.pos} {av.effect} {av.hgvs_c} {av.hgvs_p}")
+
+            if use_json:
+                for idx_v, v in enumerate(calls):
+                    entry: Dict[str, object] = {
+                        "sample_name": sample_name,
+                        "pos": int(v.pos),
+                        "ref_base": v.ref_base,
+                        "alt_base": v.alt_base,
+                        "var_type": v.var_type,
+                        "qual": int(v.qual),
+                        "clean_peak": bool(v.clean_peak),
+                        "support_ratio": float(v.support_ratio),
+                    }
+                    if idx_v in ann_by_idx:
+                        av = ann_by_idx[idx_v]
+                        entry["effect"] = av.effect
+                        entry["hgvs_c"] = av.hgvs_c
+                        entry["hgvs_p"] = av.hgvs_p
+                    all_variants_payload.append(entry)
         except Exception as exc:
-            print(f"[!] {src.name} hata: {exc}", file=sys.stderr)
-            errors += 1
+            err_list.append(make_error("VARIANT_ERROR", f"{src.name}: {exc}"))
+            if not use_json:
+                print(f"[!] {src.name} hata: {exc}", file=sys.stderr)
 
     if fmt in {"xlsx", "all"} and variants_by_sample:
         xlsx_path = export_variants_excel(variants_by_sample, out_dir / "variants_report.xlsx")
-        print(f"[+] Excel kaydedildi: {xlsx_path}")
+        artifact_paths.append(xlsx_path)
+        if not use_json:
+            print(f"[+] Excel kaydedildi: {xlsx_path}")
 
-    return 1 if errors else 0
+    if use_json:
+        exit_code = EXIT_ERROR if err_list else EXIT_OK
+        emit_json(
+            make_envelope(
+                "variant",
+                ok=(not err_list),
+                exit_code=exit_code,
+                summary={
+                    "sample_count": len(resolved),
+                    "total_variants": len(all_variants_payload),
+                    "snp_count": sum(1 for x in all_variants_payload if x["var_type"] == "SNP"),
+                    "ins_count": sum(1 for x in all_variants_payload if x["var_type"] == "INS"),
+                    "del_count": sum(1 for x in all_variants_payload if x["var_type"] == "DEL"),
+                    "errors": len(err_list),
+                },
+                data={"variants": all_variants_payload},
+                artifacts=collect_artifacts(artifact_paths),
+                errors=err_list,
+            )
+        )
+        return exit_code
+
+    return 1 if err_list else 0
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     work_dir = Path(args.dir).expanduser().resolve()
     if not work_dir.is_dir():
-        print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "report",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INVALID_DIR", f"Geçerli bir klasör değil: {work_dir}")],
+                )
+            )
+        else:
+            print(f"[!] Geçerli bir klasör değil: {work_dir}", file=sys.stderr)
         return 1
 
     if args.files:
         resolved = _resolve_input_files(args.files, work_dir)
         if resolved is None:
+            if use_json:
+                emit_json(
+                    make_envelope(
+                        "report",
+                        ok=False,
+                        exit_code=EXIT_ERROR,
+                        errors=[make_error("INPUT_ERROR", "Geçerli girdi dosyası bulunamadı.")],
+                    )
+                )
             return 1
         input_source: object = resolved
+        sample_count = len(resolved)
     else:
         input_source = work_dir
+        sample_count = len(_list_qc_candidates(work_dir))
 
     out_cand = Path(args.out).expanduser()
     out_html = out_cand if out_cand.is_absolute() else (work_dir / out_cand)
+
+    if dry_run:
+        summary = {
+            "dry_run": True,
+            "sample_count": sample_count,
+            "out_html": str(out_html),
+            "max_traces": args.max_traces,
+        }
+        if use_json:
+            emit_json(make_envelope("report", ok=True, exit_code=EXIT_OK, summary=summary, data=summary))
+        else:
+            print(f"[DRY-RUN] report: {sample_count} örnek -> {out_html}")
+        return 0
 
     try:
         out_path = generate_html_report(
@@ -2608,14 +3334,85 @@ def _cmd_report(args: argparse.Namespace) -> int:
             max_traces=args.max_traces,
         )
     except Exception as exc:
-        print(f"[!] Rapor oluşturma hatası: {exc}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "report",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("REPORT_ERROR", str(exc))],
+                )
+            )
+        else:
+            print(f"[!] Rapor oluşturma hatası: {exc}", file=sys.stderr)
         return 1
+
+    if use_json:
+        arts = collect_artifacts([out_path])
+        file_bytes = arts[0]["bytes"] if arts else 0
+        file_sha = arts[0]["sha256"] if arts else None
+        emit_json(
+            make_envelope(
+                "report",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary={
+                    "sample_count": sample_count,
+                    "out_html": str(out_path),
+                    "bytes": file_bytes,
+                    "sha256": file_sha,
+                },
+                data={
+                    "out_html": str(out_path),
+                    "bytes": file_bytes,
+                    "sha256": file_sha,
+                    "sample_count": sample_count,
+                },
+                artifacts=arts,
+            )
+        )
+        return 0
 
     print(f"[+] HTML/SVG raporu oluşturuldu: {out_path}")
     return 0
 
 
 def _cmd_update(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    if use_json and bool(args.check):
+        from .updater import _is_newer_version, check_latest_version, detect_install_mode
+
+        latest_ver, wheel_url = check_latest_version()
+        mode, _repo = detect_install_mode()
+        if latest_ver is None:
+            emit_json(
+                make_envelope(
+                    "update",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    summary={"current_version": __version__, "latest_version": None, "install_mode": mode},
+                    errors=[make_error("UPDATE_CHECK_FAILED", "En güncel sürüm bilgisi alınamadı.")],
+                )
+            )
+            return EXIT_ERROR
+        update_avail = bool(_is_newer_version(__version__, latest_ver))
+        summary = {
+            "current_version": __version__,
+            "latest_version": latest_ver,
+            "update_available": update_avail,
+            "install_mode": mode,
+        }
+        emit_json(
+            make_envelope(
+                "update",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary=summary,
+                data={**summary, "wheel_url": wheel_url},
+            )
+        )
+        return EXIT_OK
+
     return run_self_update(
         check_only=bool(args.check),
         force=bool(args.force),
@@ -2625,12 +3422,144 @@ def _cmd_update(args: argparse.Namespace) -> int:
 
 
 def _cmd_trace(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
     cand = Path(args.file).expanduser()
     if not cand.is_file():
-        print(f"[!] Dosya bulunamadı: {args.file}", file=sys.stderr)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "trace",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("FILE_NOT_FOUND", f"Dosya bulunamadı: {args.file}")],
+                )
+            )
+        else:
+            print(f"[!] Dosya bulunamadı: {args.file}", file=sys.stderr)
         return 1
-    sample_qc = evaluate_sample(cand)
-    td = load_sample_trace_data(sample_qc)
+
+    start_base = (args.start - 1) if args.start is not None and args.start > 0 else 0
+    window_width = max(1, int(args.width))
+
+    if cand.suffix.lower() == ".ab1":
+        core = get_core_module()
+        if core is not None and hasattr(core, "slice_ab1_trace_py") and use_json:
+            sl = core.slice_ab1_trace_py(str(cand), start_base, window_width)
+            emit_json(
+                make_envelope(
+                    "trace",
+                    ok=True,
+                    exit_code=EXIT_OK,
+                    summary={
+                        "file": str(cand),
+                        "sample_id": sl["sample_id"],
+                        "total_bases": int(sl["total_bases"]),
+                        "start_base": int(sl["start_base"]),
+                        "end_base": int(sl["end_base"]),
+                        "window_len": len(sl["bases"]),
+                    },
+                    data={
+                        "filename": cand.name,
+                        "is_ab1": True,
+                        "bases": sl["bases"],
+                        "qualities": [int(q) for q in sl["qualities"]],
+                        "peak_locations": [int(p) for p in sl["peak_locations"]],
+                        "trace_start": int(sl["trace_start"]),
+                        "trace_end": int(sl["trace_end"]),
+                        "traces": {k: [int(v) for v in vs] for k, vs in sl["traces"].items()},
+                    },
+                )
+            )
+            return EXIT_OK
+
+        rec = read_ab1(cand)
+        channels = ("A", "C", "G", "T")
+        traces = rec.traces if rec.traces and all(ch in rec.traces for ch in channels) else None
+        if use_json:
+            seq_u = rec.sequence.upper()
+            total_bases = len(seq_u)
+            s_idx = min(start_base, total_bases)
+            e_idx = min(s_idx + window_width, total_bases)
+            quals_slice = [int(q) for q in rec.qualities[s_idx:e_idx]] if rec.qualities else []
+            ploc_slice = [int(p) for p in rec.peak_locations[s_idx:e_idx]] if rec.peak_locations else []
+            t_start, t_end = 0, 0
+            sliced_traces: Dict[str, List[int]] = {ch: [] for ch in channels}
+            if traces:
+                t_len = min(len(traces[ch]) for ch in channels)
+                valid_p = [p for p in ploc_slice if p >= 0]
+                if t_len > 0 and valid_p:
+                    t_start = max(0, min(valid_p) - 12)
+                    t_end = min(t_len, max(valid_p) + 13)
+                    sliced_traces = {ch: [int(v) for v in traces[ch][t_start:t_end]] for ch in channels}
+            emit_json(
+                make_envelope(
+                    "trace",
+                    ok=True,
+                    exit_code=EXIT_OK,
+                    summary={
+                        "file": str(cand),
+                        "sample_id": rec.sample_id,
+                        "total_bases": total_bases,
+                        "start_base": s_idx,
+                        "end_base": e_idx,
+                        "window_len": e_idx - s_idx,
+                    },
+                    data={
+                        "filename": cand.name,
+                        "is_ab1": True,
+                        "bases": seq_u[s_idx:e_idx],
+                        "qualities": quals_slice,
+                        "peak_locations": ploc_slice,
+                        "trace_start": t_start,
+                        "trace_end": t_end,
+                        "traces": sliced_traces,
+                    },
+                )
+            )
+            return EXIT_OK
+
+        td: Optional[TracePreviewData] = TracePreviewData(
+            filename=cand.name,
+            sequence=rec.sequence.upper(),
+            qualities=[int(q) for q in rec.qualities],
+            peak_locations=[int(p) for p in rec.peak_locations],
+            traces={ch: list(traces[ch]) for ch in ("A", "T", "G", "C")} if traces else None,
+            is_ab1=True,
+        )
+    else:
+        sample_qc = evaluate_sample(cand)
+        td = load_sample_trace_data(sample_qc)
+        if use_json:
+            seq_u = td.sequence.upper()
+            total_bases = len(seq_u)
+            s_idx = min(start_base, total_bases)
+            e_idx = min(s_idx + window_width, total_bases)
+            emit_json(
+                make_envelope(
+                    "trace",
+                    ok=True,
+                    exit_code=EXIT_OK,
+                    summary={
+                        "file": str(cand),
+                        "total_bases": total_bases,
+                        "start_base": s_idx,
+                        "end_base": e_idx,
+                        "window_len": e_idx - s_idx,
+                    },
+                    data={
+                        "filename": cand.name,
+                        "is_ab1": False,
+                        "bases": seq_u[s_idx:e_idx],
+                        "qualities": [int(q) for q in td.qualities[s_idx:e_idx]],
+                        "peak_locations": [],
+                        "trace_start": 0,
+                        "trace_end": 0,
+                        "traces": {"A": [], "C": [], "G": [], "T": []},
+                    },
+                )
+            )
+            return EXIT_OK
+
     start_idx = (args.start - 1) if args.start is not None and args.start > 0 else None
     if get_ui_mode() == "complex":
         print("\n".join(render_complex_chromatogram(td, start_idx=start_idx, window_bases=args.width, width=72)))
@@ -2664,7 +3593,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
         )
         if summary.manifest_path:
             print(f"    manifest: {summary.manifest_path}")
-    return 0
+    return EXIT_ERROR if summary.errors else EXIT_OK
 
 
 def _cmd_screen(args: argparse.Namespace) -> int:
@@ -2841,12 +3770,200 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    info = collect_diagnostics()
+    info = collect_diagnostics(check_network=bool(getattr(args, "check_network", False)))
     if args.json:
         print(json.dumps(info, indent=2, ensure_ascii=False))
     else:
         print(format_diagnostics(info))
     return 0
+
+
+def _cmd_describe(args: argparse.Namespace) -> int:
+    target = args.target_command
+    want_presets = bool(args.presets)
+    want_providers = bool(args.providers)
+    try:
+        cli_data = describe_cli(target) if (target is not None or (not want_presets and not want_providers)) else None
+        presets = describe_presets() if want_presets else None
+        providers = describe_providers() if want_providers else None
+    except KeyError as exc:
+        msg = str(exc).strip("'\"")
+        if args.json:
+            emit_json(
+                make_envelope(
+                    "describe",
+                    ok=False,
+                    exit_code=EXIT_USAGE,
+                    errors=[make_error("UNKNOWN_COMMAND", msg)],
+                )
+            )
+        else:
+            print(f"[!] {msg}", file=sys.stderr)
+        return EXIT_USAGE
+
+    payload_data: Dict[str, Any] = {}
+    if cli_data is not None:
+        payload_data["commands"] = cli_data["commands"]
+    if presets is not None:
+        payload_data["presets"] = presets
+    if providers is not None:
+        payload_data["providers"] = providers
+
+    summary: Dict[str, Any] = {}
+    if cli_data is not None:
+        summary["commands"] = len(cli_data["commands"])
+    if presets is not None:
+        summary["presets"] = len(presets)
+    if providers is not None:
+        summary["providers"] = len(providers)
+
+    if args.json:
+        emit_json(
+            make_envelope(
+                "describe",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary=summary,
+                data=payload_data,
+            )
+        )
+    else:
+        print(format_describe_text(cli_data=cli_data, presets=presets, providers=providers))
+    return EXIT_OK
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    try:
+        info = inspect_path(args.path, max_files=max(1, int(args.max_files)))
+    except FileNotFoundError as exc:
+        msg = str(exc)
+        if args.json:
+            emit_json(
+                make_envelope(
+                    "inspect",
+                    ok=False,
+                    exit_code=EXIT_NOT_FOUND,
+                    errors=[make_error("PATH_NOT_FOUND", msg)],
+                )
+            )
+        else:
+            print(f"[!] {msg}", file=sys.stderr)
+        return EXIT_NOT_FOUND
+
+    if args.json:
+        emit_json(
+            make_envelope(
+                "inspect",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary={
+                    "target": info["target"],
+                    **info["counts"],
+                    "qc_pass": info["qc_summary"]["pass"],
+                    "qc_fail": info["qc_summary"]["fail"],
+                },
+                data=info,
+                uncertainty_flags=info["uncertainty_flags"],
+                suggested_next_commands=info["suggested_next_commands"],
+            )
+        )
+    else:
+        print(format_inspect_text(info))
+    return EXIT_OK
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    want_list = bool(getattr(args, "list_tools", False))
+    want_config = bool(getattr(args, "config_snippet", False))
+    use_json = bool(getattr(args, "json", False))
+
+    if want_list or want_config:
+        data: Dict[str, Any] = {}
+        summary: Dict[str, Any] = {"mcp_available": is_mcp_available()}
+        if want_list:
+            tools = list_mcp_tools()
+            data["tools"] = tools
+            summary["tool_count"] = len(tools)
+        if want_config:
+            snippet = build_config_snippet()
+            data["config_snippet"] = snippet
+            if not want_list:
+                data.update(snippet)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "mcp",
+                    ok=True,
+                    exit_code=EXIT_OK,
+                    summary=summary,
+                    data=data,
+                )
+            )
+        else:
+            if want_list:
+                tools = data["tools"]
+                print(f"sanger-cli MCP tools ({len(tools)}):")
+                print("─" * 52)
+                for tool in tools:
+                    print(f"  {tool['name']:<22} : {tool['description']}")
+            if want_config:
+                if want_list:
+                    print("")
+                print(json.dumps(data["config_snippet"], indent=2, ensure_ascii=False))
+        return EXIT_OK
+
+    return run_stdio_server()
+
+
+def _cmd_init_agent(args: argparse.Namespace) -> int:
+    use_json = bool(getattr(args, "json", False))
+    try:
+        res = init_agent_files(
+            target=args.target,
+            out_dir=args.out_dir,
+            force=bool(getattr(args, "force", False)),
+        )
+    except (ValueError, FileNotFoundError, OSError) as exc:
+        msg = str(exc)
+        if use_json:
+            emit_json(
+                make_envelope(
+                    "init-agent",
+                    ok=False,
+                    exit_code=EXIT_ERROR,
+                    errors=[make_error("INIT_AGENT_ERROR", msg)],
+                )
+            )
+        else:
+            print(f"[!] {msg}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if use_json:
+        emit_json(
+            make_envelope(
+                "init-agent",
+                ok=True,
+                exit_code=EXIT_OK,
+                summary={
+                    "target": res["target"],
+                    "out_dir": res["out_dir"],
+                    "force": res["force"],
+                    "written_count": len(res["written"]),
+                    "skipped_count": len(res["skipped_existing"]),
+                },
+                data={
+                    "target": res["target"],
+                    "out_dir": res["out_dir"],
+                    "force": res["force"],
+                    "written": res["written"],
+                    "skipped_existing": res["skipped_existing"],
+                },
+                artifacts=res["artifacts"],
+            )
+        )
+    else:
+        print(format_init_agent_text(res))
+    return EXIT_OK
 
 
 def _cmd_completion(args: argparse.Namespace) -> int:
@@ -2861,7 +3978,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--lang", choices=["tr", "en"], default=None)
     pre_parser.add_argument("--ui", choices=["basic", "complex"], default=None)
+    pre_parser.add_argument("--no-input", action="store_true", default=False)
     pre_args, remaining_argv = pre_parser.parse_known_args(raw_argv)
+    want_json = "--json" in raw_argv
     init_lang(cli_lang=pre_args.lang)
     init_ui_mode(cli_mode=pre_args.ui)
 
@@ -2901,6 +4020,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_doctor(sub_args)
         if cmd == "completion":
             return _cmd_completion(sub_args)
+        if cmd == "describe":
+            return _cmd_describe(sub_args)
+        if cmd == "inspect":
+            return _cmd_inspect(sub_args)
+        if cmd == "mcp":
+            return _cmd_mcp(sub_args)
+        if cmd == "init-agent":
+            return _cmd_init_agent(sub_args)
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -2965,5 +4092,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(f"[+] Excel kaydedildi: {path}")
         return 0
+
+    if pre_args.no_input or not sys.stdin.isatty():
+        msg = (
+            "Interactive mode requires a TTY. "
+            "Use an explicit subcommand (e.g. 'qc', 'pipeline', 'recall', 'doctor') or remove --no-input."
+        )
+        if want_json:
+            err = make_error(
+                "INTERACTIVE_REQUIRES_TTY",
+                msg,
+                suggested_fix="Run with an explicit subcommand such as 'sanger-cli qc <dir> --json' or 'sanger-cli doctor --json'.",
+            )
+            emit_json(
+                make_envelope(
+                    "interactive",
+                    ok=False,
+                    exit_code=EXIT_USAGE,
+                    errors=[err],
+                    suggested_next_commands=["sanger-cli --help", "sanger-cli doctor --json"],
+                    command_executed=command_line_str(raw_argv),
+                )
+            )
+        else:
+            print(f"[!] INTERACTIVE_REQUIRES_TTY: {msg}", file=sys.stderr)
+        return EXIT_USAGE
 
     return run_interactive(work_dir)

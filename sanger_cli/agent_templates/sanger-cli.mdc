@@ -1,0 +1,33 @@
+---
+description: Safe non-interactive sanger-cli usage rules for Sanger (.ab1) & FASTQ bioinformatics workflows
+globs: ["**/*.ab1", "**/*.fastq", "**/*.fq", "**/*.fasta", "**/*.fas", "**/*.fa"]
+alwaysApply: false
+---
+
+# sanger-cli Cursor Rule
+
+## Decision Tree
+
+When the user provides a folder or sequencing file:
+
+1. First run `sanger-cli inspect <path> --json --no-input` (read-only discovery).
+2. Run `sanger-cli doctor --json --no-input` to confirm engine and tool availability.
+3. Run `sanger-cli describe <command> --json --no-input` if unsure of any flag.
+4. Before long BLAST calls or file writes, run `--dry-run --json --no-input` and ask the user for approval.
+5. Read results strictly from Envelope v1 JSON (`summary`, `data`, `uncertainty_flags`, `artifacts`, `errors`).
+
+## Anti-Hallucination Rules
+
+1. Never invent flag names — if unsure, run `sanger-cli describe <command> --json`.
+2. Never guess species or organism names without running BLAST.
+3. If identity is `<97%` or `AMBIGUOUS_TOP_HITS`, `TAXONOMIC_WARNING`, or `MIXED_TEMPLATE_SUSPECT` is present, do not report a definitive species name; explicitly report the uncertainty.
+4. Take all numeric values (length, QV, Q20%, CRL20, identity, variant, e-value, bit-score) strictly from `summary` / `data` / `artifacts` in `--json` output.
+5. Always show `--dry-run` and obtain user confirmation before long network calls or file-writing steps.
+6. Never call bare `sanger-cli`; always pass a subcommand with `--json --no-input` (or use MCP `sanger_*` tools).
+
+## MCP Setup
+
+```bash
+pip install "sanger-cli[mcp]"
+sanger-cli mcp --config-snippet --json
+```

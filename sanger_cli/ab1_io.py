@@ -586,11 +586,19 @@ def trim_primers(
     max_mismatches: int = 2,
 ) -> Tuple[str, List[int]]:
     """Automatically trim common Sanger barcode primers from 5' and 3' ends."""
-    if primers is None:
-        core = _backend.get_core_module()
-        if core is not None and hasattr(core, "trim_primers_py"):
-            ts, tq = core.trim_primers_py(seq, [int(q) for q in quals], int(max_mismatches))
+    core = _backend.get_core_module()
+    if core is not None and hasattr(core, "trim_primers_py"):
+        q_ints = [int(q) for q in quals]
+        if primers is None:
+            ts, tq = core.trim_primers_py(seq, q_ints, int(max_mismatches))
             return str(ts), [int(q) for q in tq]
+        try:
+            custom_arg = [(str(name), str(p)) for name, p in primers]
+            ts, tq = core.trim_primers_py(seq, q_ints, int(max_mismatches), custom_arg)
+            return str(ts), [int(q) for q in tq]
+        except TypeError:
+            # Older compiled _core without custom_primers argument -> fall back to Python
+            pass
 
     n = len(seq)
     if n == 0:

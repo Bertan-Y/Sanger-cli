@@ -18,7 +18,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import requests
 
@@ -438,6 +438,8 @@ def compute_workers(
         return 1
     if provider == "rnacentral":
         return min(num_samples, 2)
+    if provider == "ncbi":
+        return min(num_samples, max(2, min(4, cpu)))
     return min(num_samples, max(2, min(8, cpu)))
 
 
@@ -1704,6 +1706,7 @@ def query_provider(
     db_path: Optional[str] = None,
     api_key: Optional[str] = None,
     email: Optional[str] = None,
+    status_cb: Optional[Callable[[str], None]] = None,
 ) -> List[BlastHit]:
     """Dispatch a sequence query to the selected BLAST/identification provider."""
     prov = (provider or "ncbi").strip().lower()
@@ -1748,14 +1751,16 @@ def query_provider(
         raise ValueError(f"Özel veritabanı için yol veya API URL tanımlı değil: {provider}")
 
     if prov == "ncbi":
-        hits = _blast_excel.blast_sequence(
-            sequence,
-            database=db,
-            entrez_query=entrez_query,
-            hitlist_size=hitlist_size,
-            email=email,
-            api_key=api_key,
-        )
+        ncbi_kwargs: Dict[str, Any] = {
+            "database": db,
+            "entrez_query": entrez_query,
+            "hitlist_size": hitlist_size,
+            "email": email,
+            "api_key": api_key,
+        }
+        if status_cb is not None:
+            ncbi_kwargs["status_cb"] = status_cb
+        hits = _blast_excel.blast_sequence(sequence, **ncbi_kwargs)
     elif prov == "bold":
         hits = query_bold(sequence, database=db, hitlist_size=hitlist_size)
     elif prov == "ebi":

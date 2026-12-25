@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.util
 import shutil
+import socket
 import sqlite3
 import sys
 from pathlib import Path
@@ -12,12 +14,50 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__
 from ._backend import get_backend_name
-from .blast_providers import get_saved_api_key, get_saved_email, has_custom_email
+from .blast_providers import get_saved_api_key, get_saved_db_path, get_saved_email, has_custom_email
 from .i18n import get_config_path, get_lang
 from .ui.config import get_ui_mode
 
+_FALLBACK_SUBCMDS = (
+    "qc",
+    "recall",
+    "convert",
+    "blast",
+    "assemble",
+    "variant",
+    "report",
+    "trace",
+    "pipeline",
+    "screen",
+    "deconvolve",
+    "plate",
+    "export",
+    "doctor",
+    "completion",
+    "update",
+    "describe",
+    "inspect",
+)
 
-def collect_diagnostics() -> Dict[str, Any]:
+
+def _get_subcommands() -> List[str]:
+    try:
+        from .cli import _SUBCOMMANDS
+
+        return sorted(_SUBCOMMANDS)
+    except Exception:
+        return sorted(_FALLBACK_SUBCMDS)
+
+
+def _check_ncbi_network(timeout: float = 2.0) -> bool:
+    try:
+        with socket.create_connection(("blast.ncbi.nlm.nih.gov", 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def collect_diagnostics(*, check_network: bool = False) -> Dict[str, Any]:
     """Gather runtime health diagnostics for sanger-cli."""
     deps: Dict[str, Optional[str]] = {}
     for pkg in ("openpyxl", "requests", "Bio"):
@@ -43,7 +83,21 @@ def collect_diagnostics() -> Dict[str, Any]:
         except Exception:
             cache_entries = 0
 
-    return {
+    saved_db_path: Optional[str] = None
+    try:
+        for prov in ("local_blast", "local_fasta", "ncbi"):
+            val = get_saved_db_path(prov)
+            if val:
+                saved_db_path = val
+                break
+    except Exception:
+        saved_db_path = None
+    local_db_exists = bool(saved_db_path and Path(saved_db_path).exists())
+
+    mcp_available = importlib.util.find_spec("mcp") is not None
+    subcommands = _get_subcommands()
+
+    info: Dict[str, Any] = {
         "version": __version__,
         "python": sys.version.split()[0],
         "platform": sys.platform,
@@ -63,7 +117,14 @@ def collect_diagnostics() -> Dict[str, Any]:
         "blast_email": get_saved_email(),
         "blast_email_custom": has_custom_email(),
         "ezbiocloud_api_key_set": bool(get_saved_api_key("ezbiocloud")),
+        "saved_db_path": saved_db_path,
+        "local_db_exists": local_db_exists,
+        "mcp_available": mcp_available,
+        "subcommands": subcommands,
     }
+    if check_network:
+        info["network_reachable"] = _check_ncbi_network(timeout=2.0)
+    return info
 
 
 def format_diagnostics(info: Dict[str, Any]) -> str:
@@ -92,20 +153,29 @@ def format_diagnostics(info: Dict[str, Any]) -> str:
     lines.append(
         f"  BLAST Cache    : {cache['entries']} entries ({cache['size_bytes']} bytes) — {cache['path']}"
     )
+    if "saved_db_path" in info:
+        db_state = "exists" if info.get("local_db_exists") else "not found"
+        db_val = info["saved_db_path"] or "not configured"
+        lines.append(f"  Local DB       : {db_val}" + (f" ({db_state})" if info["saved_db_path"] else ""))
+    if "mcp_available" in info:
+        lines.append(f"  MCP SDK        : {'installed' if info['mcp_available'] else 'not installed'}")
+    if "network_reachable" in info:
+        lines.append(
+            f"  NCBI Network   : {'reachable' if info['network_reachable'] else 'unreachable'}"
+        )
     return "\n".join(lines)
-
-
-_SUBCMDS = "qc recall convert blast assemble variant report trace pipeline screen deconvolve plate export doctor completion update"
 
 
 def generate_completion_script(shell: str) -> str:
     """Return a lightweight tab-completion script for bash, zsh, or fish."""
     sh = shell.strip().lower()
+    subcmds_list = _get_subcommands()
+    subcmds_str = " ".join(subcmds_list)
     if sh == "bash":
         return (
             "_sanger_cli_completions() {\n"
             "  local cur=${COMP_WORDS[COMP_CWORD]}\n"
-            f'  local cmds="{_SUBCMDS}"\n'
+            f'  local cmds="{subcmds_str}"\n'
             "  if [[ ${COMP_CWORD} -eq 1 ]]; then\n"
             '    COMPREPLY=( $(compgen -W "${cmds} --help --version --lang --ui" -- "${cur}") )\n'
             "  fi\n"
@@ -116,13 +186,13 @@ def generate_completion_script(shell: str) -> str:
         return (
             "#compdef sanger-cli sangercli\n"
             "_sanger_cli() {\n"
-            f"  local -a cmds=({_SUBCMDS})\n"
+            f"  local -a cmds=({subcmds_str})\n"
             "  _describe 'command' cmds\n"
             "}\n"
             "compdef _sanger_cli sanger-cli sangercli\n"
         )
     if sh == "fish":
-        lines = [f"complete -c sanger-cli -f -n '__fish_use_subcommand' -a '{cmd}'" for cmd in _SUBCMDS.split()]
-        lines.extend(f"complete -c sangercli -f -n '__fish_use_subcommand' -a '{cmd}'" for cmd in _SUBCMDS.split())
+        lines = [f"complete -c sanger-cli -f -n '__fish_use_subcommand' -a '{cmd}'" for cmd in subcmds_list]
+        lines.extend(f"complete -c sangercli -f -n '__fish_use_subcommand' -a '{cmd}'" for cmd in subcmds_list)
         return "\n".join(lines) + "\n"
     raise ValueError(f"Unsupported shell: {shell!r}. Expected bash, zsh, or fish.")

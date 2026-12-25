@@ -34,6 +34,19 @@ SUPPORTED_DATABASES: Dict[str, Tuple[str, str]] = {
     "16S_ribosomal_rna": ("16S_ribosomal_rna", "16S ribosomal RNA (Bacteria/Archaea)"),
 }
 
+NCBI_CONGESTED_RTOE_THRESHOLD = 300  # seconds (5 min)
+_CONGESTED_DB_FALLBACK: Dict[str, Tuple[str, Optional[str]]] = {
+    "16S_ribosomal_rna": (
+        "core_nt",
+        "(Bacteria[Organism] OR Archaea[Organism]) AND 16S ribosomal RNA[Title]",
+    ),
+    "its_refseq_fungi": (
+        "core_nt",
+        "Fungi[Organism] AND internal transcribed spacer[Title]",
+    ),
+    "nt": ("core_nt", None),
+}
+
 _STOP_WORDS_RE = re.compile(
     r"\b(?:16S|18S|28S|5\.8S|ITS1|ITS2|ITS|ribosomal|internal|transcribed|spacer|"
     r"small|large|subunit|partial|complete|sequence|gene|genome|chromosome|rRNA)\b",
@@ -135,6 +148,15 @@ def _ncbi_rate_wait(has_api_key: bool) -> None:
         _LAST_NCBI_REQUEST_TS = time.monotonic()
 
 
+def _emit_status(status_cb: Optional[Callable[[str], None]], msg: str) -> None:
+    """Safely invoke an optional status callback without breaking BLAST execution."""
+    if status_cb is not None:
+        try:
+            status_cb(msg)
+        except Exception:
+            pass
+
+
 def _submit_qblast(
     sequence: str,
     database: str = "nt",
@@ -154,10 +176,12 @@ def _submit_qblast(
     payload = {
         "CMD": "Put",
         "PROGRAM": "blastn",
+        "MEGABLAST": "on",
         "DATABASE": db_name,
         "QUERY": sequence,
         "HITLIST_SIZE": str(hitlist_size),
         "FORMAT_TYPE": "XML",
+        "TOOL": "sanger-cli",
         "EMAIL": resolved_email,
     }
     if entrez_query:
@@ -176,7 +200,13 @@ def _submit_qblast(
     rid_match = re.search(r"RID\s*=\s*([A-Z0-9-]+)", text)
     rtoe_match = re.search(r"RTOE\s*=\s*(\d+)", text)
     if not rid_match:
-        raise RuntimeError("NCBI QBLAST RID alınamadı.")
+        err_match = re.search(
+            r"(?:Message ID#\d+[^\n<]*|Error:\s*[^\n<]+|CPU usage[^\n<]*)",
+            text,
+            re.IGNORECASE,
+        )
+        detail = f" ({err_match.group(0).strip()})" if err_match else ""
+        raise RuntimeError(f"NCBI QBLAST RID alınamadı{detail}.")
 
     rid = rid_match.group(1)
     rtoe = int(rtoe_match.group(1)) if rtoe_match else 10
@@ -186,49 +216,80 @@ def _submit_qblast(
 def _poll_qblast(
     rid: str,
     initial_wait: int = 8,
-    poll_interval: int = 7,
+    poll_interval: int = 10,
     max_wait_seconds: int = 300,
     timeout: int = 30,
     api_key: Optional[str] = None,
+    status_cb: Optional[Callable[[str], None]] = None,
 ) -> str:
     """Poll NCBI QBLAST until XML results are ready."""
     from .blast_providers import _get_http_session, get_ncbi_api_key
 
     resolved_api_key = (api_key or "").strip() or (get_ncbi_api_key() or "")
+    start_ts = time.monotonic()
     time.sleep(max(5, min(initial_wait, 15)))
-    elapsed = initial_wait
+    sim_elapsed = float(initial_wait)
 
-    while elapsed <= max_wait_seconds:
+    def _http_get(params: Dict[str, str]) -> requests.Response:
+        _ncbi_rate_wait(bool(resolved_api_key))
+        if requests.get is not _ORIG_REQUESTS_GET:
+            return requests.get(NCBI_BLAST_URL, params=params, timeout=timeout)
+        return _get_http_session().get(NCBI_BLAST_URL, params=params, timeout=timeout)
+
+    while max(time.monotonic() - start_ts, sim_elapsed) <= max_wait_seconds:
+        current_elapsed = max(time.monotonic() - start_ts, sim_elapsed)
         try:
-            params: Dict[str, str] = {
+            info_params: Dict[str, str] = {
                 "CMD": "Get",
+                "FORMAT_OBJECT": "SearchInfo",
                 "RID": rid,
-                "FORMAT_TYPE": "XML",
             }
             if resolved_api_key:
-                params["api_key"] = resolved_api_key
+                info_params["api_key"] = resolved_api_key
 
-            _ncbi_rate_wait(bool(resolved_api_key))
-            if requests.get is not _ORIG_REQUESTS_GET:
-                resp = requests.get(NCBI_BLAST_URL, params=params, timeout=timeout)
-            else:
-                resp = _get_http_session().get(NCBI_BLAST_URL, params=params, timeout=timeout)
+            resp = _http_get(info_params)
             resp.raise_for_status()
             body = resp.text
 
+            # Backward compatibility: direct XML response (e.g. unit test mocks)
             if body.lstrip().startswith("<?xml") or "<BlastOutput>" in body:
+                _emit_status(status_cb, f"NCBI RID={rid} — READY")
                 return body
 
             if "Status=FAILED" in body:
                 raise RuntimeError(f"NCBI BLAST sorgusu başarısız oldu (RID={rid}).")
             if "Status=UNKNOWN" in body:
                 raise RuntimeError(f"NCBI BLAST RID geçersiz veya süresi doldu (RID={rid}).")
+            if "Status=READY" in body:
+                _emit_status(status_cb, f"NCBI RID={rid} — READY")
+                if "ThereAreHits=no" in body:
+                    return '<?xml version="1.0"?><BlastOutput/>'
+                xml_params: Dict[str, str] = {
+                    "CMD": "Get",
+                    "FORMAT_TYPE": "XML",
+                    "RID": rid,
+                }
+                if resolved_api_key:
+                    xml_params["api_key"] = resolved_api_key
+                xml_resp = _http_get(xml_params)
+                xml_resp.raise_for_status()
+                xml_body = xml_resp.text
+                if xml_body.lstrip().startswith("<?xml") or "<BlastOutput>" in xml_body:
+                    return xml_body
+            else:
+                _emit_status(
+                    status_cb,
+                    f"NCBI RID={rid} — WAITING ({int(current_elapsed)}s)...",
+                )
         except requests.RequestException:
             # Transient network error: retry after polite wait
-            pass
+            _emit_status(
+                status_cb,
+                f"NCBI RID={rid} — WAITING ({int(current_elapsed)}s)...",
+            )
 
         time.sleep(poll_interval)
-        elapsed += poll_interval
+        sim_elapsed += poll_interval
 
     raise TimeoutError(f"NCBI BLAST zaman aşımı ({max_wait_seconds}s, RID={rid}).")
 
@@ -305,9 +366,10 @@ def blast_sequence(
     database: str = "nt",
     entrez_query: Optional[str] = None,
     hitlist_size: int = 10,
-    max_retries: int = 2,
+    max_retries: int = 1,
     email: Optional[str] = None,
     api_key: Optional[str] = None,
+    status_cb: Optional[Callable[[str], None]] = None,
 ) -> List[BlastHit]:
     """Query NCBI BLAST for a DNA sequence and return up to `hitlist_size` BlastHits."""
     clean_seq = clean_dna_sequence(sequence)
@@ -325,11 +387,40 @@ def blast_sequence(
                 email=email,
                 api_key=api_key,
             )
-            xml_text = _poll_qblast(
-                rid,
-                initial_wait=max(6, min(rtoe, 12)),
-                api_key=api_key,
-            )
+            if rtoe > NCBI_CONGESTED_RTOE_THRESHOLD:
+                fallback = _CONGESTED_DB_FALLBACK.get(database)
+                if fallback is None:
+                    db_lower = database.lower()
+                    fallback = next(
+                        (val for key, val in _CONGESTED_DB_FALLBACK.items() if key.lower() == db_lower),
+                        None,
+                    )
+                if fallback is not None:
+                    fb_db, fb_entrez = fallback
+                    if entrez_query and fb_entrez:
+                        merged_entrez: Optional[str] = f"({entrez_query}) AND ({fb_entrez})"
+                    else:
+                        merged_entrez = entrez_query or fb_entrez
+                    _emit_status(
+                        status_cb,
+                        f"NCBI {database} kuyruğu yoğun (~{max(1, rtoe // 60)} dk) → {fb_db} ile hızlı sorgulanıyor...",
+                    )
+                    rid, rtoe = _submit_qblast(
+                        clean_seq,
+                        database=fb_db,
+                        entrez_query=merged_entrez,
+                        hitlist_size=hitlist_size,
+                        email=email,
+                        api_key=api_key,
+                    )
+            _emit_status(status_cb, f"NCBI RID={rid} (~{rtoe}s)...")
+            poll_kwargs: Dict[str, object] = {
+                "initial_wait": max(5, min(rtoe, 15)),
+                "api_key": api_key,
+            }
+            if status_cb is not None:
+                poll_kwargs["status_cb"] = status_cb
+            xml_text = _poll_qblast(rid, **poll_kwargs)  # type: ignore[arg-type]
             return _parse_blast_xml(xml_text, max_hits=hitlist_size)
         except Exception as exc:
             last_err = exc
@@ -614,6 +705,7 @@ def run_blast_batch(
     api_key: Optional[str] = None,
     workers: Optional[int] = None,
     email: Optional[str] = None,
+    status_cb: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[SampleBlastResult], Path]:
     """Run BLAST/identification for (sample_name, sequence) pairs concurrently and export to Excel."""
     from . import _backend
@@ -708,16 +800,20 @@ def run_blast_batch(
                             progress_cb(completed, total, name)
                     return idx, res
             try:
-                hits = query_provider(
-                    seq,
-                    provider=prov,
-                    database=resolved_db,
-                    entrez_query=entrez_query,
-                    hitlist_size=hitlist_size,
-                    db_path=resolved_db_path,
-                    api_key=api_key,
-                    email=email,
-                )
+                query_kwargs: Dict[str, object] = {
+                    "provider": prov,
+                    "database": resolved_db,
+                    "entrez_query": entrez_query,
+                    "hitlist_size": hitlist_size,
+                    "db_path": resolved_db_path,
+                    "api_key": api_key,
+                    "email": email,
+                }
+                if status_cb is not None:
+                    query_kwargs["status_cb"] = lambda msg, _name=name: _emit_status(
+                        status_cb, f"{_name}: {msg}"
+                    )
+                hits = query_provider(seq, **query_kwargs)  # type: ignore[arg-type]
                 res = _build_sample_result(name, seq, hits, None, qc)
             except EbiRateLimitError as exc:
                 msg = str(exc)

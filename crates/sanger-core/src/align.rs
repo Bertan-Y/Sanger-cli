@@ -1,4 +1,6 @@
-//! Forward + reverse Sanger read overlap assembly and consensus calling.
+//! Forward + reverse Sanger read pairing and overlap consensus assembly.
+
+use rayon::prelude::*;
 
 /// Result of assembling a forward and reverse Sanger read pair.
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +304,30 @@ pub fn assemble_forward_reverse(
     })
 }
 
+/// Assemble multiple forward/reverse read pairs in parallel using `rayon`.
+///
+/// Each element in `pairs` is `(sample_name, fwd_seq, fwd_quals, rev_seq, rev_quals)`.
+pub fn batch_assemble_pairs(
+    pairs: &[(String, String, Vec<u8>, String, Vec<u8>)],
+    min_overlap: usize,
+    min_identity: f64,
+) -> Vec<(String, Result<ConsensusResult, String>)> {
+    pairs
+        .par_iter()
+        .map(|(name, fwd_seq, fwd_quals, rev_seq, rev_quals)| {
+            let res = assemble_forward_reverse(
+                fwd_seq,
+                fwd_quals,
+                rev_seq,
+                rev_quals,
+                min_overlap,
+                min_identity,
+            );
+            (name.clone(), res)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,4 +416,79 @@ mod tests {
         let err = assemble_forward_reverse(fwd, &fq, rev, &rq, 10, 0.90).unwrap_err();
         assert!(err.contains("identity") || err.contains("Overlap"));
     }
+
+    #[test]
+    fn test_batch_assemble_pairs_parallel() {
+        let full = "ATGCGTACGTAGCTAGCTAGCATGCATGCATGCAATTGGCC";
+        let fwd = full[..30].to_string();
+        let rev = revcomp(&full[10..]);
+        let fq = vec![35u8; fwd.len()];
+        let rq = vec![40u8; rev.len()];
+        let pairs = vec![
+            ("S1".to_string(), fwd.clone(), fq.clone(), rev.clone(), rq.clone()),
+            ("S2".to_string(), "AAAA".to_string(), vec![30; 4], "GGGG".to_string(), vec![30; 4]),
+        ];
+        let results = batch_assemble_pairs(&pairs, 15, 0.75);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, "S1");
+        assert_eq!(results[0].1.as_ref().unwrap().consensus_seq, full);
+        assert_eq!(results[1].0, "S2");
+        assert!(results[1].1.is_err());
+    }
+
+    #[test]
+    fn test_pairwise_identity_matrix() {
+        let seqs = vec![
+            "ACGT-A".to_string(),
+            "ACGTTA".to_string(),
+            "TCGT--".to_string(),
+        ];
+        let mat = pairwise_identity_matrix(&seqs);
+        assert_eq!(mat.len(), 3);
+        assert!((mat[0][0] - 100.0).abs() < 1e-9);
+        assert!((mat[0][1] - 100.0).abs() < 1e-9); // '-' skipped in both -> ACGTA == ACGTA
+        assert!((mat[0][2] - 75.0).abs() < 1e-9);  // 4 non-gap cols, 3 match (C,G,T)
+        assert!((mat[1][2] - 75.0).abs() < 1e-9);
+        assert!((mat[2][0] - mat[0][2]).abs() < 1e-9);
+    }
+}
+
+/// Compute an N x N pairwise sequence identity matrix (0.0..=100.0) in parallel.
+///
+/// Mirrors Python `export_pkg._write_identity_matrix`: compares uppercased bases
+/// at each position, skipping columns where either sequence contains `'-'`.
+pub fn pairwise_identity_matrix(seqs: &[String]) -> Vec<Vec<f64>> {
+    let n = seqs.len();
+    let upper: Vec<Vec<u8>> = seqs
+        .iter()
+        .map(|s| s.bytes().map(|b| b.to_ascii_uppercase()).collect())
+        .collect();
+
+    (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let s_i = &upper[i];
+            let mut row = vec![0.0f64; n];
+            for j in 0..n {
+                let s_j = &upper[j];
+                let mut comp = 0usize;
+                let mut matched = 0usize;
+                for (&a, &b) in s_i.iter().zip(s_j.iter()) {
+                    if a == b'-' || b == b'-' {
+                        continue;
+                    }
+                    comp += 1;
+                    if a == b {
+                        matched += 1;
+                    }
+                }
+                row[j] = if comp > 0 {
+                    (matched as f64 / comp as f64) * 100.0
+                } else {
+                    0.0
+                };
+            }
+            row
+        })
+        .collect()
 }

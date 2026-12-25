@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from . import __version__
-from .ab1_io import ab1_to_fasta
+from ._backend import get_backend_name
+from .ab1_io import ab1_to_fasta, batch_ab1_to_fasta
 from .assemble import batch_assemble
 from .blast_excel import run_blast_batch
+from .provenance import collect_artifacts
 from .qc import QCThresholds, analyze_directory
-from .recall import RecallParams, recall_ab1
+from .recall import RecallParams, batch_recall_ab1, recall_ab1
 from .report import generate_html_report
 
 
@@ -161,33 +163,49 @@ def run_pipeline(
     recalled_count = 0
     if do_recall:
         recall_dir = dest_dir / "base_recall"
-        for r in failed:
-            if r.path.suffix.lower() != ".ab1":
-                continue
+        failed_ab1 = [r for r in failed if r.path.suffix.lower() == ".ab1"]
+        if failed_ab1:
             try:
-                recall_ab1(r.path, params=RecallParams(), out_dir=recall_dir)
-                recalled_count += 1
-            except Exception as exc:
-                errors.append(f"recall:{r.filename}: {exc}")
+                recalled_results = batch_recall_ab1(
+                    [r.path for r in failed_ab1],
+                    params=RecallParams(),
+                    out_dir=recall_dir,
+                )
+                recalled_count = len(recalled_results)
+            except Exception:
+                for r in failed_ab1:
+                    try:
+                        recall_ab1(r.path, params=RecallParams(), out_dir=recall_dir)
+                        recalled_count += 1
+                    except Exception as exc:
+                        errors.append(f"recall:{r.filename}: {exc}")
 
     # 3. Trim & convert .ab1 -> fasta/
     fasta_dir = dest_dir / "fasta"
     fasta_dir.mkdir(parents=True, exist_ok=True)
     trimmed_outputs: List[Path] = []
-    for r in results:
-        if r.path.suffix.lower() != ".ab1":
-            continue
+    ab1_results = [r for r in results if r.path.suffix.lower() == ".ab1"]
+    if ab1_results:
         try:
-            out_fa = fasta_dir / f"{r.path.stem}.fasta"
-            ab1_to_fasta(
-                r.path,
-                out_path=out_fa,
+            trimmed_outputs = batch_ab1_to_fasta(
+                src_dir,
+                out_dir=fasta_dir,
                 trim_method=cfg.trim_method,
                 trim_primers=cfg.trim_primers,
             )
-            trimmed_outputs.append(out_fa)
-        except Exception as exc:
-            errors.append(f"trim:{r.filename}: {exc}")
+        except Exception:
+            for r in ab1_results:
+                try:
+                    out_fa = fasta_dir / f"{r.path.stem}.fasta"
+                    ab1_to_fasta(
+                        r.path,
+                        out_path=out_fa,
+                        trim_method=cfg.trim_method,
+                        trim_primers=cfg.trim_primers,
+                    )
+                    trimmed_outputs.append(out_fa)
+                except Exception as exc:
+                    errors.append(f"trim:{r.filename}: {exc}")
 
     # 4. F+R consensus assembly
     assembled_pairs = 0
@@ -251,12 +269,20 @@ def run_pipeline(
     )
 
     manifest_path = dest_dir / "manifest.json"
+    artifact_candidates: List[Any] = [
+        blast_xlsx,
+        report_html,
+    ]
+    artifact_candidates.extend(trimmed_outputs)
+    manifest_artifacts = collect_artifacts(artifact_candidates)
     manifest_payload = {
         "sanger_cli_version": __version__,
+        "engine": get_backend_name(),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "preset": asdict(cfg),
         "thresholds": asdict(th),
         "summary": summary.to_dict(),
+        "artifacts": manifest_artifacts,
     }
     manifest_path.write_text(
         json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n",
